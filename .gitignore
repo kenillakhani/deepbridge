@@ -23,3 +23,8 @@ logs/
 # Accidentally committed virtualenvs / site-packages
 meet/
 meet312/
+
+# Debug / session artifacts
+chat.md
+data/debug/
+*.mjs

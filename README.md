@@ -1,238 +1,234 @@
 <div align="center">
 
-# 🔐 DeepSeek PoW Bypass
+```
+██████╗ ███████╗███████╗██████╗ ██████╗ ██████╗ ██╗██████╗  ██████╗ ███████╗
+██╔══██╗██╔════╝██╔════╝██╔══██╗██╔══██╗██╔══██╗██║██╔══██╗██╔════╝ ██╔════╝
+██║  ██║█████╗  █████╗  ██████╔╝██████╔╝██████╔╝██║██║  ██║██║  ███╗█████╗  
+██║  ██║██╔══╝  ██╔══╝  ██╔═══╝ ██╔══██╗██╔══██╗██║██║  ██║██║   ██║██╔══╝  
+██████╔╝███████╗███████╗██║     ██████╔╝██║  ██║██║██████╔╝╚██████╔╝███████╗
+╚═════╝ ╚══════╝╚══════╝╚═╝     ╚═════╝ ╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝ ╚══════╝
+```
 
-### Automated DeepSeek Chat Client with PoW Challenge Solving
-
-![Python](https://img.shields.io/badge/Python-3.10+-blue?style=for-the-badge&logo=python&logoColor=white)
-![Playwright](https://img.shields.io/badge/Playwright-1.45+-green?style=for-the-badge&logo=playwright&logoColor=white)
-![curl_cffi](https://img.shields.io/badge/curl__cffi-TLS%20Impersonation-orange?style=for-the-badge)
-![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)
+### Run **opencode** and **Claude Code** on DeepSeek's free web chat — no API key.
 
 <br/>
 
-```
- ██████╗ ███████╗███╗   ██╗████████╗███████╗███████╗
-██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝██╔════╝██╔════╝
-██║  ███╗█████╗  ██╔██╗ ██║   ██║   █████╗  ███████╗
-██║   ██║██╔══╝  ██║╚██╗██║   ██║   ██╔══╝  ╚════██║
-╚██████╔╝███████╗██║ ╚████║   ██║   ███████╗███████║
- ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚══════╝
-            PoW Bypass • Chat Automation
-```
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?style=for-the-badge&logo=playwright&logoColor=white)
+![curl_cffi](https://img.shields.io/badge/curl__cffi-Chrome_TLS-FF6C37?style=for-the-badge)
+![Flask](https://img.shields.io/badge/Flask-waitress-000000?style=for-the-badge&logo=flask&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-83_passing-brightgreen?style=for-the-badge)
 
----
+<br/>
+
+**A local proxy that turns [chat.deepseek.com](https://chat.deepseek.com) into a drop-in model backend**
+**for your favorite coding agents — with real tool calling, agentic loops, and vision.**
 
 </div>
 
-## ✨ Features
+---
 
-| Feature | Description |
-|---------|-------------|
-| 🔑 **Auto Login** | Persistent browser profile — login once, use forever |
-| ⚡ **PoW Solver** | WebAssembly-based challenge solver via in-browser Worker |
-| 🛡️ **TLS Impersonation** | `curl_cffi` with Chrome 99 fingerprint |
-| 🌐 **Web UI** | Clean chat interface at `localhost:5050` |
-| 💬 **Session Memory** | Full conversation context across messages |
-| 🔄 **Auto Retry** | Fallback to CDP intercept if Worker PoW fails |
+## Highlights
+
+| | |
+|---|---|
+| **Two APIs, one backend** | Speaks **OpenAI** (`/v1/chat/completions`) for opencode *and* **Anthropic** (`/v1/messages`) for Claude Code |
+| **Real tool calling** | Teaches DeepSeek a tool protocol, parses its calls, and emits native `tool_calls` / `tool_use` your agent runs |
+| **Context caching** | Reuses one DeepSeek session per conversation and sends only new turns — DeepSeek caches the rest server-side |
+| **Vision + PDFs** | Uploads images to DeepSeek's **vision** model (true multimodal), PDFs via text extraction |
+| **Low latency** | Background pool pre-solves the anti-bot PoW; agent housekeeping calls are answered locally |
+| **One-command switch** | Flip Claude Code between real Claude and DeepSeek with a single command |
 
 ---
 
-## 🏗️ Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Web UI (Flask)                        │
-│                   localhost:5050                         │
-└──────────────────────┬──────────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────────┐
-│                  DeepSeekClient                          │
-│          Session management • SSE parsing                │
-└──────┬───────────────────────────────────┬──────────────┘
-       │                                   │
-┌──────▼──────────┐              ┌─────────▼──────────────┐
-│  Browser Thread │              │    curl_cffi (TLS)     │
-│  Playwright     │              │    chrome99 fingerprint │
-│  ├─ Login       │              │    DeepSeek API calls   │
-│  ├─ PoW Worker  │              └────────────────────────┘
-│  └─ CDP Intercept│
-└─────────────────┘
-```
-
----
-
-## 🚀 Quick Start
-
-### 1. Clone & Setup
+## Quick start
 
 ```bash
-git clone https://github.com/meetvaghani12/deepseek_cffi_bypass.git
-cd deepseek_cffi_bypass
+git clone <this-repo> && cd deepseek_cffi_bypass
 
-python -m venv meet312
-source meet312/bin/activate   # macOS/Linux
-# meet312\Scripts\activate    # Windows
-
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
-```
 
-### 2. Configure Credentials
+cp .env.example .env          # add your DeepSeek web login (DEEPSEEK_EMAIL / PASSWORD)
+
+PYTHONPATH=. python scripts/proxy_server.py     # → http://localhost:5051
+```
 
 ```bash
-cp .env.example .env
+curl -s localhost:5051/health
+# {"status":"ok","client_ready":true,"pow_pool_ready":3,"tracked_conversations":0}
 ```
 
-```env
-DEEPSEEK_EMAIL=your_email@gmail.com
-DEEPSEEK_PASSWORD=your_password
-```
+**opencode** → point a provider at base URL `http://localhost:5051/v1` (any dummy key).
 
-### 3. Run
+**Claude Code** →
 
-**Web UI (recommended):**
 ```bash
-PYTHONPATH=. python scripts/web_ui.py
-# Open http://localhost:5050
+python scripts/switch_provider.py deepseek   # switch to DeepSeek  (restart Claude Code)
+python scripts/switch_provider.py claude      # switch back
+python scripts/switch_provider.py status      # show active provider
 ```
 
-**CLI:**
+---
+
+## How it works
+
+Your coding agent thinks it's talking to a normal OpenAI/Anthropic API. Under the hood,
+DeepBridge drives the **consumer web chat**: a persistent browser logs in once and solves
+DeepSeek's anti-bot Proof-of-Work, while a local proxy translates every request both ways.
+
+```mermaid
+flowchart TB
+    subgraph Agents [" "]
+        direction LR
+        OC["opencode<br/><sub>OpenAI /v1/chat/completions</sub>"]
+        CC["Claude Code<br/><sub>Anthropic /v1/messages</sub>"]
+    end
+
+    subgraph Proxy ["DeepBridge proxy · run_turn"]
+        direction TB
+        AUX["Short-circuit housekeeping calls<br/><sub>title · autocomplete · quota → answered locally</sub>"]
+        FILTER["Filter tools<br/><sub>300–400 tools → the ~40 relevant ones</sub>"]
+        MAP["Map to a session<br/><sub>session id → one reused DeepSeek chat, only new turns</sub>"]
+        UP["Upload attachments<br/><sub>image → vision model · PDF → text extraction</sub>"]
+        PARSE["Translate tool calls<br/><sub>DeepSeek XML/JSON → native tool_calls / tool_use</sub>"]
+        AUX --> FILTER --> MAP --> UP --> PARSE
+    end
+
+    subgraph Backend ["DeepSeek web session"]
+        direction TB
+        CLIENT["DeepSeekClient<br/><sub>build payload · parse p/v SSE stream</sub>"]
+        SESSION["PersistentSession<br/><sub>curl_cffi Chrome TLS · PoW pool · browser thread</sub>"]
+        DS[("chat.deepseek.com<br/><sub>/chat/completion · /file/upload_file</sub>")]
+        CLIENT --> SESSION --> DS
+    end
+
+    OC --> Proxy
+    CC --> Proxy
+    Proxy -->|"prompt + ref_file_ids"| Backend
+    DS -.->|"text / tool call"| Proxy
+    Proxy -.->|"native response"| Agents
+```
+
+### The request lifecycle
+
+```mermaid
+sequenceDiagram
+    participant A as Coding Agent
+    participant P as DeepBridge
+    participant D as DeepSeek Web
+
+    A->>P: request (messages · tools · images)
+    Note over P: housekeeping call?<br/>→ answer locally, done
+    Note over P: filter tools · map to session · upload images
+    P->>D: only the NEW turn (+ pre-solved PoW)
+    D-->>P: SSE stream → text or tool call
+    Note over P: XML/JSON tool call → native tool_calls
+    P-->>A: native response
+    A->>A: execute tool
+    A->>P: request + tool result
+    P->>D: tool result as next turn (same session)
+    D-->>P: final answer
+    P-->>A: done
+```
+
+<details>
+<summary><b>Step by step</b></summary>
+
+1. **Request arrives** at `/v1/chat/completions` (opencode) or `/v1/messages` (Claude Code). Anthropic requests are translated to the internal shape.
+2. **Housekeeping short-circuit** — Claude Code's background calls (session titles, next-prompt suggestions, quota probes) are answered locally: no DeepSeek round-trip, no latency, no output pollution.
+3. **Tool filtering** — a session with many MCP servers can send 300–400 tools; DeepBridge keeps the core tools plus any whose server you mention, cutting a ~480 KB prompt to ~16 KB.
+4. **Session mapping** — using the agent's stable session id, one DeepSeek chat is reused across all turns and only the *new* turns are sent, so the big system prompt isn't re-sent every request.
+5. **Attachment upload** — images are uploaded and forked to the vision model (`ref_file_ids` + `model_type: vision`); PDFs/docs use text extraction.
+6. **Send to DeepSeek** — a pre-solved PoW token is attached and the request goes out over `curl_cffi` with a Chrome TLS fingerprint; the `p`/`v` SSE stream is parsed back to text.
+7. **Translate the reply** — a tool call (XML `<read>…` or JSON `Read({…})`) becomes native `tool_calls` / `tool_use`; if DeepSeek narrated intent without acting, DeepBridge re-prompts once.
+8. **Loop** — the agent executes the tool and calls back; the result is folded into the same DeepSeek session as the next turn until the task is done.
+
+</details>
+
+### Why a browser is involved
+
+DeepSeek's web endpoint is guarded by an anti-bot **Proof-of-Work** (a SHA-3 puzzle solved
+by an in-page WASM worker) and TLS fingerprinting. DeepBridge keeps a **persistent Chromium
+profile** that logs in once and solves PoW with DeepSeek's own worker; the actual chat
+requests go out via **`curl_cffi`** impersonating Chrome's TLS stack. The browser is used
+only for login, PoW, and file upload — not for every message.
+
+---
+
+## Project structure
+
+```
+scripts/
+  proxy_server.py      # the proxy: routes, run_turn, aux/attachment handling, SSE
+  switch_provider.py   # toggle Claude Code between Claude and DeepBridge
+
+src/proxy/
+  anthropic_api.py     # Anthropic ⇄ internal translation · session id · image blocks
+  aux_requests.py      # detect + locally answer Claude Code's background requests
+  tool_filter.py       # trim 300–400 tools to the relevant subset
+  tool_protocol.py     # XML tool-teaching prompt + tool-call parser (XML & JSON)
+  conversation.py      # map stateless requests → one stateful DeepSeek session
+  render.py            # fold new turns into one DeepSeek prompt
+src/api/
+  client.py            # DeepSeekClient — build completion payload, parse SSE
+  sse_parser.py        # DeepSeek web p/v/o SSE patch-stream parser
+  models.py            # response dataclasses
+src/network/
+  session.py           # PersistentSession · PoW pool · image upload · auth recovery
+  pow.py               # PoW solving (browser WASM worker + CDP fallback)
+  tls.py               # curl_cffi Chrome TLS session
+src/browser/           # persistent Chromium profile + automated login
+src/anti_detection/    # fingerprint spoofing + Chrome-shaped headers
+config/settings.py     # login + timeouts (from .env)
+tests/                 # 83 offline tests
+```
+
+---
+
+## Testing
+
+Offline, no browser or network needed (the DeepSeek client is mocked):
+
 ```bash
-PYTHONPATH=. python scripts/interactive_demo.py
+for t in tests/test_*.py; do python "$t"; done
 ```
 
-**Python API:**
-```python
-from src.api.client import DeepSeekClient
-
-client = DeepSeekClient()
-print(client.chat("Hello!").choices[0].message.content)
-client.session.close()
-```
+Covers SSE parsing, tool-call parsing/translation, session mapping, the full proxy flow,
+the Anthropic endpoint, tool filtering, housekeeping-request handling, the PoW pool, and
+image/PDF handling.
 
 ---
 
-## 📁 Project Structure
+## Troubleshooting
 
+Run with `DEEPSEEK_DEBUG=1` to dump each request's prompt, DeepSeek reply, parsed tool
+calls, and upload results to `data/debug/`:
+
+```bash
+PYTHONPATH=. DEEPSEEK_DEBUG=1 python scripts/proxy_server.py
 ```
-deepseek_pow_bypass/
-├── src/
-│   ├── api/
-│   │   ├── client.py          # DeepSeekClient — chat + SSE parsing
-│   │   └── models.py          # Pydantic response models
-│   ├── browser/
-│   │   ├── launcher.py        # Persistent browser context
-│   │   ├── solver.py          # Automated login + CAPTCHA handling
-│   │   └── context.py         # Browser context management
-│   ├── network/
-│   │   ├── session.py         # BrowserSession + PersistentSession
-│   │   ├── pow.py             # PoW solving (Worker + CDP fallback)
-│   │   └── tls.py             # curl_cffi TLS impersonation
-│   ├── anti_detection/
-│   │   ├── fingerprint.py     # Browser fingerprint spoofing
-│   │   └── headers.py         # Realistic request headers
-│   ├── cookies/
-│   │   └── refresh.py         # Cookie management
-│   └── web/
-│       └── server.py          # Flask web UI
-├── scripts/
-│   ├── web_ui.py              # Launch web server
-│   └── interactive_demo.py    # CLI chat
-├── data/
-│   └── browser_profile/       # Persistent Chromium profile
-├── .env.example
-├── requirements.txt
-└── README.md
-```
+
+| Symptom | Cause / fix |
+|---|---|
+| `model may not exist` in Claude Code | The proxy advertises the `claude-*` ids Claude Code probes; add yours to `_ADVERTISED_MODELS` if different |
+| PoW rejected / a slow request | A stale pooled token is re-solved fresh automatically — transient |
+| Auth error after a long session | The token is refreshed from the live browser on a 401 and retried |
 
 ---
 
-## ⚙️ How It Works
+## Notes
 
-### 1. Authentication
-```
-Browser launches → Persistent profile preserves cookies
-→ Auto-login if needed → userToken captured from localStorage
-→ Bearer token = "Bearer " + userToken
-```
-
-### 2. PoW Challenge Solving
-```
-Request chat/completion
-→ App intercepts via WASM Worker
-→ Solves SHA-3 challenge (difficulty: 144000)
-→ Attaches x-ds-pow-response header
-→ curl_cffi sends request with TLS impersonation
-```
-
-### 3. Fallback: CDP Intercept
-```
-Worker fails → CDP Fetch intercept enabled
-→ Type message in browser → Intercept chat/completion request
-→ Capture auth + PoW headers → Strip PoW (preserve for reuse)
-→ Forward with curl_cffi
-```
-
----
-
-## 🔧 API Usage
-
-```python
-from src.api.client import DeepSeekClient
-
-client = DeepSeekClient()
-
-# Single message
-response = client.chat("Explain quantum computing")
-print(response.choices[0].message.content)
-
-# Conversation (automatically maintains context)
-client.chat("My name is Alice")
-response = client.chat("What's my name?")  # Remembers "Alice"
-
-# With options
-response = client.chat(
-    "Search for latest news",
-    thinking_enabled=True,
-    search_enabled=True
-)
-
-# Reset session
-client.session.close()
-client = DeepSeekClient()
-```
-
----
-
-## 📋 Requirements
-
-| Dependency | Version | Purpose |
-|-----------|---------|---------|
-| Python | 3.10+ | Runtime |
-| Playwright | 1.45+ | Browser automation |
-| curl_cffi | 0.5.10+ | TLS impersonation |
-| Flask | 3.0+ | Web UI |
-| Pydantic | 2.0+ | Data models |
-
----
-
-## ⚠️ Disclaimer
-
-This project is for **educational purposes only**. Use responsibly and respect DeepSeek's Terms of Service. The author is not responsible for any misuse.
-
----
-
-## 📄 License
-
-MIT License — see [LICENSE](LICENSE) for details.
+- DeepBridge drives chat.deepseek.com's private endpoints and anti-bot PoW — DeepSeek can
+  change the PoW worker or SSE format at any time, which may require an update here.
+- DeepSeek-V3 via the web is capable but mid-tier; it won't match Claude on the hardest
+  multi-step agentic work, and MCP tools surface only when you mention their server.
+- Single user / single session — not built for concurrent multi-user serving.
+- Use an account you own and respect DeepSeek's Terms of Service.
 
 ---
 
 <div align="center">
-
-**Built with 🧠 by [Meet Vaghani](https://github.com/meetvaghani12)**
-
-⭐ Star this repo if you found it useful!
-
+<sub>MIT License · built for developers who want DeepSeek in their agent of choice</sub>
 </div>
