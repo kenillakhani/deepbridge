@@ -67,8 +67,8 @@ def test_tool_result_continuation():
     assert p2.new_turns[-1]["role"] == "tool"
 
 
-def test_divergence_starts_fresh_session():
-    """If history shrinks or the prefix changes, it's a new/branched conversation."""
+def test_new_key_starts_fresh_session():
+    """A conversation we've never seen (different key) opens a fresh DeepSeek session."""
     t = ConversationTracker()
     p1 = t.plan_turn([_u("first convo")], SYS)
     t.commit(p1, "S1", "M1")
@@ -79,15 +79,22 @@ def test_divergence_starts_fresh_session():
     assert p2.conversation_key != p1.conversation_key
 
 
-def test_edited_history_same_first_turn_but_diverged_middle():
-    """Same opening turn, but a middle turn changed => not an extension => fresh."""
+def test_known_key_diverged_middle_resumes_same_session():
+    """
+    Same conversation key but a middle turn changed (a branch, or a client that compacted
+    its history). We RESUME the same DeepSeek session and send only the turns past the
+    common prefix — the server already holds that prefix.
+    """
     t = ConversationTracker()
     p1 = t.plan_turn([_u("hi"), _a("A"), _u("more")], SYS)
     t.commit(p1, "S1", "M1")
 
-    # Same first turn "hi", but second turn differs -> not a strict extension.
+    # Same first turn "hi", but the second turn differs -> diverges at index 1.
     p2 = t.plan_turn([_u("hi"), _a("DIFFERENT"), _u("more")], SYS)
-    assert p2.is_new_session is True
+    assert p2.is_new_session is False
+    assert p2.prior_session_id == "S1"
+    # Shared prefix is just the first turn; everything from the divergence is resent.
+    assert [m["content"] for m in p2.new_turns] == ["DIFFERENT", "more"]
 
 
 def test_commit_updates_parent_for_chaining():
@@ -147,6 +154,92 @@ def test_upstream_system_folded_in():
     # weak model), with the override directive between them.
     assert plan.system_prompt.index("UPSTREAM RULES") < plan.system_prompt.index(SYS)
     assert "OVERRIDES ANY TOOL FORMAT ABOVE" in plan.system_prompt
+
+
+# ---------------------------------------------------------------------------
+# Persistence / restart resume (the actual bug this feature fixes)
+# ---------------------------------------------------------------------------
+
+import tempfile
+from src.proxy.store import ConversationStore
+
+
+def _fresh_store():
+    d = tempfile.mkdtemp()
+    return os.path.join(d, "conversations.db")
+
+
+def test_restart_resumes_existing_deepseek_session():
+    """
+    THE bug: restart the proxy and a returning Claude Code session must reuse its existing
+    DeepSeek chat, not mint a new one. Simulated by building a second tracker over the same
+    DB file (a fresh process would do exactly this on startup).
+    """
+    db = _fresh_store()
+
+    t1 = ConversationTracker(store=ConversationStore(db))
+    p1 = t1.plan_turn([_u("hi")], SYS, conversation_id="SESS-R")
+    t1.commit(p1, ds_session_id="DS-123", new_parent_id=42)
+
+    # --- proxy restarts: brand-new tracker, same DB ---
+    t2 = ConversationTracker(store=ConversationStore(db))
+    p2 = t2.plan_turn([_u("hi"), _a("hello"), _u("continue")],
+                      SYS, conversation_id="SESS-R")
+    assert p2.is_new_session is False, "should resume, not create a new DeepSeek chat"
+    assert p2.prior_session_id == "DS-123"
+    assert p2.prior_parent_id == 42
+    assert [m["content"] for m in p2.new_turns] == ["hello", "continue"]
+
+
+def test_parent_message_id_survives_restart_as_int():
+    """parent_message_id must round-trip through SQLite as a native int (u32 contract)."""
+    db = _fresh_store()
+    t1 = ConversationTracker(store=ConversationStore(db))
+    p1 = t1.plan_turn([_u("x")], SYS, conversation_id="SESS-INT")
+    t1.commit(p1, "DS-1", new_parent_id=999999)
+
+    t2 = ConversationTracker(store=ConversationStore(db))
+    p2 = t2.plan_turn([_u("x"), _a("y"), _u("z")], SYS, conversation_id="SESS-INT")
+    assert p2.prior_parent_id == 999999
+    assert isinstance(p2.prior_parent_id, int)
+
+
+def test_restart_then_diverge_still_resumes():
+    """After restart, a diverged history for a known key resumes the same session."""
+    db = _fresh_store()
+    t1 = ConversationTracker(store=ConversationStore(db))
+    p1 = t1.plan_turn([_u("a"), _a("B"), _u("c")], SYS, conversation_id="SESS-D")
+    t1.commit(p1, "DS-9", 7)
+
+    t2 = ConversationTracker(store=ConversationStore(db))
+    # Same key, middle turn changed -> resume same DeepSeek session from the divergence.
+    p2 = t2.plan_turn([_u("a"), _a("CHANGED"), _u("c")], SYS, conversation_id="SESS-D")
+    assert p2.is_new_session is False
+    assert p2.prior_session_id == "DS-9"
+    assert [m["content"] for m in p2.new_turns] == ["CHANGED", "c"]
+
+
+def test_eviction_removes_from_store():
+    """A conversation evicted for staleness must not resurrect on restart."""
+    db = _fresh_store()
+    t1 = ConversationTracker(ttl=0.0, store=ConversationStore(db))  # everything is instantly stale
+    p1 = t1.plan_turn([_u("hi")], SYS, conversation_id="SESS-E")
+    t1.commit(p1, "DS-E", 1)
+    # A subsequent plan_turn triggers eviction of the now-stale record.
+    t1.plan_turn([_u("unrelated")], SYS, conversation_id="SESS-OTHER")
+
+    t2 = ConversationTracker(store=ConversationStore(db))
+    assert "cid:SESS-E" not in t2._convs
+
+
+def test_no_store_still_works():
+    """The tracker must function with no store (opencode / tests / store disabled)."""
+    t = ConversationTracker()  # store=None
+    p1 = t.plan_turn([_u("hi")], SYS, conversation_id="S")
+    t.commit(p1, "DS", 1)
+    p2 = t.plan_turn([_u("hi"), _a("y"), _u("z")], SYS, conversation_id="S")
+    assert p2.is_new_session is False
+    assert p2.prior_session_id == "DS"
 
 
 if __name__ == "__main__":

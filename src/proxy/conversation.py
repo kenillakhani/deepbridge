@@ -9,13 +9,23 @@ The impedance mismatch this solves:
     thing the web endpoint has to Claude Code's prompt/KV caching, and you only get it
     by chaining instead of re-sending everything.
 
-Strategy — prefix continuation:
+Strategy — prefix continuation + session resume:
   In an agentic loop, request N+1's message list is request N's list plus a few appended
   turns (the assistant's tool call + the tool result, etc.). So we fingerprint each
   conversation by the content it has already delivered to a DeepSeek session. When a new
   request's messages are a strict EXTENSION of a tracked conversation, we replay only the
-  appended turns (cache hit). When they diverge or shrink (a branch, an edit, or a brand
-  new chat), we start a fresh DeepSeek session.
+  appended turns (cache hit).
+
+  When a request for a KNOWN conversation key diverges (a branch, or the client compacted
+  its history) we still REUSE the same DeepSeek session and send only the turns past the
+  common prefix — the server already holds that prefix, so re-sending it would duplicate
+  context. A brand-new key (never seen) is the only case that opens a fresh DeepSeek chat.
+
+Durability:
+  The registry is optionally backed by a `ConversationStore` (SQLite). It is loaded on
+  startup and written on every commit, so restarting the proxy does NOT abandon in-flight
+  DeepSeek chats — a returning session id resumes its existing chat instead of minting a
+  new one.
 
 This module is pure bookkeeping; it does not talk to the network. It hands back a plan:
 "use DeepSeek session S, with parent P, and send these new turns."
@@ -26,6 +36,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+from src.proxy.store import ConversationStore, ConversationRecord
 
 logger = logging.getLogger(__name__)
 
@@ -96,11 +108,21 @@ class TurnPlan:
 class ConversationTracker:
     """Thread-safe registry mapping opencode conversations to DeepSeek sessions."""
 
-    def __init__(self, ttl: float = 3600.0, max_conversations: int = 256):
+    def __init__(self, ttl: float = 3600.0, max_conversations: int = 256,
+                 store: Optional[ConversationStore] = None):
         self._convs: Dict[str, _Conversation] = {}
         self._lock = threading.Lock()
         self._ttl = ttl
         self._max = max_conversations
+        self._store = store
+        if store is not None:
+            for key, rec in store.load_all().items():
+                self._convs[key] = _Conversation(
+                    ds_session_id=rec.ds_session_id,
+                    parent_message_id=rec.parent_message_id,
+                    sent_signatures=rec.sent_signatures,
+                    last_used=rec.last_used,
+                )
 
     @staticmethod
     def _split_system(messages: List[Message]) -> Tuple[List[Message], List[Message]]:
@@ -123,15 +145,21 @@ class ConversationTracker:
 
     def _evict_if_needed_locked(self) -> None:
         now = time.time()
+        removed: List[str] = []
         stale = [k for k, c in self._convs.items() if now - c.last_used > self._ttl]
         for k in stale:
             self._convs.pop(k, None)
+            removed.append(k)
         if len(self._convs) > self._max:
             # Drop least-recently-used down to the cap.
             for k, _ in sorted(self._convs.items(), key=lambda kv: kv[1].last_used)[
                 : len(self._convs) - self._max
             ]:
                 self._convs.pop(k, None)
+                removed.append(k)
+        # Keep the durable store in sync so evicted rows don't resurrect on restart.
+        if removed and self._store is not None:
+            self._store.delete(removed)
 
     def plan_turn(self, messages: List[Message], system_prompt: str,
                   conversation_id: Optional[str] = None) -> TurnPlan:
@@ -167,13 +195,23 @@ class ConversationTracker:
             self._evict_if_needed_locked()
             conv = self._convs.get(key)
 
-            if conv is not None and self._is_extension(conv.sent_signatures, signatures):
-                # Continuation: send only the appended turns.
-                already = len(conv.sent_signatures)
-                new_turns = non_system[already:]
+            # Known conversation with a live DeepSeek session — RESUME it. This covers both
+            # the common case (strict extension: send the appended turns) and divergence
+            # after a restart/branch (send everything past the common prefix). Either way we
+            # keep the same DeepSeek chat, because the server already holds the shared prefix
+            # and re-sending it would duplicate context.
+            if conv is not None and conv.ds_session_id:
+                common = self._common_prefix_len(conv.sent_signatures, signatures)
+                new_turns = non_system[common:]
                 conv.last_used = time.time()
-                logger.info("conversation %s continues (%d prior, %d new turns)",
-                            key, already, len(new_turns))
+                if common == len(conv.sent_signatures):
+                    logger.info("conversation %s continues (%d prior, %d new turns)",
+                                key, common, len(new_turns))
+                else:
+                    logger.info("conversation %s diverged (shared %d of %d prior, %d new "
+                                "turns) — resuming same DeepSeek session %s",
+                                key, common, len(conv.sent_signatures), len(new_turns),
+                                conv.ds_session_id)
                 return TurnPlan(
                     is_new_session=False,
                     conversation_key=key,
@@ -184,8 +222,8 @@ class ConversationTracker:
                     all_signatures=signatures,
                 )
 
-            # New or diverged conversation: fresh DeepSeek session, replay everything.
-            logger.info("conversation %s is new/branched (%d turns) — fresh session",
+            # Brand-new (or never-committed) conversation: fresh DeepSeek session.
+            logger.info("conversation %s is new (%d turns) — fresh session",
                         key, len(non_system))
             return TurnPlan(
                 is_new_session=True,
@@ -198,13 +236,14 @@ class ConversationTracker:
             )
 
     @staticmethod
-    def _is_extension(prior: List[str], current: List[str]) -> bool:
-        """True if `current` starts with all of `prior` and is at least as long."""
-        if not prior:
-            return False
-        if len(current) < len(prior):
-            return False
-        return current[: len(prior)] == prior
+    def _common_prefix_len(prior: List[str], current: List[str]) -> int:
+        """Length of the leading run where `prior` and `current` agree."""
+        n = 0
+        for a, b in zip(prior, current):
+            if a != b:
+                break
+            n += 1
+        return n
 
     def commit(self, plan: TurnPlan, ds_session_id: str, new_parent_id: Optional[str]) -> None:
         """Record the outcome of a turn so the next request can continue it."""
@@ -218,3 +257,12 @@ class ConversationTracker:
                 conv.parent_message_id = new_parent_id
             conv.sent_signatures = plan.all_signatures
             conv.last_used = time.time()
+            # Persist so this mapping survives a proxy restart.
+            if self._store is not None:
+                self._store.upsert(ConversationRecord(
+                    key=plan.conversation_key,
+                    ds_session_id=conv.ds_session_id,
+                    parent_message_id=conv.parent_message_id,
+                    sent_signatures=conv.sent_signatures,
+                    last_used=conv.last_used,
+                ))

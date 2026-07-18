@@ -15,6 +15,9 @@ venv/
 data/browser_profile/
 data/session.json
 data/proxies.json
+data/conversations.db
+data/conversations.db-wal
+data/conversations.db-shm
 data/debug/
 logs/
 *.log

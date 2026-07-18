@@ -35,6 +35,7 @@ from src.proxy.tool_protocol import (
     strip_thinking,
 )
 from src.proxy.conversation import ConversationTracker
+from src.proxy.store import ConversationStore
 from src.proxy.render import render_turns
 from src.proxy.tool_filter import filter_tools, summarize_filter
 from src.proxy import anthropic_api
@@ -48,7 +49,12 @@ MODEL_ID = "deepseek-chat"
 # ---------------------------------------------------------------------------
 # Shared state
 # ---------------------------------------------------------------------------
-_tracker = ConversationTracker()
+# Persist conversation -> DeepSeek-session mappings so a proxy restart resumes existing
+# chats instead of minting new ones. Stored in data/conversations.db (git-ignored).
+_DB_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "conversations.db"
+)
+_tracker = ConversationTracker(store=ConversationStore(_DB_PATH))
 _client = None
 _client_lock = threading.Lock()
 
