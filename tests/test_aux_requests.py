@@ -70,21 +70,19 @@ def test_real_coding_request_not_short_circuited():
 
 def test_end_to_end_short_circuit_no_deepseek_call():
     """A suggestion request must not create a DeepSeek session or call chat()."""
-    import scripts.proxy_server as proxy
-    from src.proxy.conversation import ConversationTracker
+    from src.deepbridge.core import turn as turn_core
+    from tests.helpers import make_service
 
     class NoCallClient:
         created = 0
         chatted = 0
         def create_session(self): NoCallClient.created += 1; return "S1"
         def chat(self, *a, **k): NoCallClient.chatted += 1; raise AssertionError("must not call DeepSeek")
-    proxy.get_client = lambda: NoCallClient()
-    proxy._client = NoCallClient()
-    proxy._tracker = ConversationTracker()
+    service = make_service(client=NoCallClient())
 
     msgs = [{"role": "system", "content": "[SUGGESTION MODE: Suggest what the user might type next]"},
             {"role": "user", "content": "read a file"}]
-    text, calls = proxy.run_turn(msgs, None, model="claude-3-5-haiku-20241022")
+    text, calls = turn_core.run_turn(service, msgs, None, model="claude-3-5-haiku-20241022")
     assert text == "" and calls == []
     assert NoCallClient.created == 0 and NoCallClient.chatted == 0
 

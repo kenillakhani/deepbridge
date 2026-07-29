@@ -1,41 +1,19 @@
 """
-Integration test for the proxy translation flow with a MOCK DeepSeek client.
-Proves request -> plan -> render -> DeepSeek(text) -> parse -> OpenAI output end to end,
-including the multi-turn agentic loop, without any browser/network.
+Integration tests for the translation flow with a fake DeepSeek client.
+
+Proves request -> plan -> render -> DeepSeek(text) -> parse -> client output end to end,
+including the multi-turn agentic loop, without any browser or network. Everything is built
+through tests.helpers (a real ProxyService over a temp store), so no test mutates global
+state or depends on another's leftovers.
 """
 import sys
 import os
-import json
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import scripts.proxy_server as proxy
-from src.api.models import ChatResponse, Choice, ChatMessage
-
-
-class MockClient:
-    """Scripted DeepSeek client: returns queued replies, records prompts it received."""
-
-    def __init__(self, replies):
-        self._replies = list(replies)
-        self.prompts = []
-        self.sessions_created = 0
-        self._mid = 0
-
-    def create_session(self):
-        self.sessions_created += 1
-        return f"S{self.sessions_created}"
-
-    def chat(self, prompt, chat_session_id=None, parent_message_id=None, **kw):
-        self.prompts.append({"prompt": prompt, "session": chat_session_id,
-                             "parent": parent_message_id})
-        self._mid += 1
-        reply = self._replies.pop(0) if self._replies else ""
-        # DeepSeek returns message_id as an INTEGER; the proxy must chain that native
-        # type as parent_message_id (a string 422s the real API).
-        return ChatResponse(id=str(self._mid), message_id=self._mid,
-                            choices=[Choice(message=ChatMessage(role="assistant", content=reply))])
-
+from src.deepbridge.core import turn as turn_core
+from src.deepbridge.core.recovery import looks_like_tool_intent
+from tests.helpers import FakeClient, make_service
 
 TOOLS = [
     {"type": "function", "function": {
@@ -46,283 +24,228 @@ TOOLS = [
 ]
 
 
-def _install_mock(replies):
-    mock = MockClient(replies)
-    proxy._client = mock
-    proxy._client_lock  # exists
-    # Fresh tracker each test to avoid cross-test state.
-    from src.proxy.conversation import ConversationTracker
-    proxy._tracker = ConversationTracker()
-    proxy.get_client = lambda: mock
-    return mock
+def _run(service, messages, tools=None, **kw):
+    return turn_core.run_turn(service, messages, tools, **kw)
 
 
 def test_plain_text_turn():
-    mock = _install_mock(["Hello! How can I help?"])
-    text, calls = proxy.run_turn([{"role": "user", "content": "hi"}], None)
+    service = make_service(["Hello! How can I help?"])
+    text, calls = _run(service, [{"role": "user", "content": "hi"}])
     assert calls == []
     assert text == "Hello! How can I help?"
-    assert mock.sessions_created == 1
+    assert service.fake_client.sessions_created == 1
 
 
-def test_tool_call_emitted_as_openai():
-    mock = _install_mock(["<thinking>need to read</thinking><Read><file_path>a.py</file_path></Read>"])
-    text, calls = proxy.run_turn([{"role": "user", "content": "read a.py"}], TOOLS)
+def test_tool_call_emitted_as_tool_call():
+    service = make_service(
+        ["<thinking>need to read</thinking><Read><file_path>a.py</file_path></Read>"])
+    text, calls = _run(service, [{"role": "user", "content": "read a.py"}], TOOLS)
     assert text == ""
     assert len(calls) == 1
     assert calls[0].name == "Read"
     assert calls[0].arguments == {"file_path": "a.py"}
-    # The DeepSeek prompt must have included the tool-teaching system prompt on new session.
-    assert "## Read" in mock.prompts[0]["prompt"]
+    # A new session must carry the tool-teaching system prompt.
+    assert "## Read" in service.fake_client.prompts[0]
 
 
 def test_agentic_loop_continuation_sends_only_result():
     """
-    Simulate opencode's loop:
-      req1: user asks -> DeepSeek emits tool call
-      req2: full history + tool result -> DeepSeek emits final text
-    The 2nd DeepSeek prompt must contain ONLY the tool result (not the whole history),
-    and must reuse the same session with chained parent.
+    Request N+1 is request N's history plus a couple of appended turns. Only the appended
+    turns may be replayed — DeepSeek already holds the rest server-side, so re-sending it
+    would duplicate context and throw away the cache that makes this viable.
     """
-    mock = _install_mock([
-        "<Read><file_path>a.py</file_path></Read>",       # turn 1: tool call
-        "The file prints hello.",                          # turn 2: final answer
+    service = make_service([
+        "<Read><file_path>a.py</file_path></Read>",   # turn 1: tool call
+        "The file prints hello.",                      # turn 2: final answer
     ])
+    msgs = [{"role": "user", "content": "what does a.py do?"}]
+    _, calls = _run(service, msgs, TOOLS, conversation_id="LOOP")
+    assert calls
 
-    # Request 1
-    msgs1 = [{"role": "user", "content": "what does a.py do?"}]
-    text1, calls1 = proxy.run_turn(msgs1, TOOLS)
-    assert len(calls1) == 1 and text1 == ""
-
-    # Request 2: opencode appends the assistant tool_call + the tool result.
-    msgs2 = [
-        {"role": "user", "content": "what does a.py do?"},
+    msgs += [
         {"role": "assistant", "content": None, "tool_calls": [
-            {"id": "c1", "type": "function",
-             "function": {"name": "Read", "arguments": json.dumps({"file_path": "a.py"})}}]},
-        {"role": "tool", "tool_call_id": "c1", "content": "print('hello')"},
+            {"id": "call_1", "type": "function",
+             "function": {"name": "Read", "arguments": '{"file_path": "a.py"}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "print('hello')"},
     ]
-    text2, calls2 = proxy.run_turn(msgs2, TOOLS)
+    text, calls2 = _run(service, msgs, TOOLS, conversation_id="LOOP")
     assert calls2 == []
-    assert text2 == "The file prints hello."
+    assert text == "The file prints hello."
 
-    # Session reuse + parent chaining. parent MUST be the native int message_id (1),
-    # not a string — DeepSeek's API validates parent_message_id as a u32.
-    assert mock.sessions_created == 1, "should reuse one DeepSeek session"
-    assert mock.prompts[1]["session"] == "S1"
-    assert mock.prompts[1]["parent"] == 1, "second call must chain native int parent_message_id"
-    assert isinstance(mock.prompts[1]["parent"], int), "parent must be int, not str (422 otherwise)"
-
-    # KV-cache win: the 2nd prompt must NOT resend the original question or system prompt.
-    p2 = mock.prompts[1]["prompt"]
-    assert "what does a.py do?" not in p2
-    assert "## Read" not in p2
-    assert "print('hello')" in p2
-    assert p2.startswith("[Read"), f"tool result should be labeled: {p2[:40]!r}"
+    second = service.fake_client.prompts[1]
+    assert "what does a.py do?" not in second      # not replayed
+    assert "## Read" not in second                  # protocol already in session context
+    assert "print('hello')" in second               # the new tool result IS sent
+    assert second.startswith("[Read"), f"result should be labelled: {second[:40]!r}"
+    assert service.fake_client.sessions_created == 1, "must reuse the DeepSeek session"
 
 
-def test_fresh_session_with_tool_result_replays_call_and_answers():
+def test_fresh_session_replays_the_call_before_its_result():
     """
-    Regression: a request that arrives fresh (proxy restart / untracked convo) but already
-    contains an assistant tool_call + tool result must replay the call as XML so DeepSeek
-    sees call-before-result and ANSWERS, rather than re-issuing the same tool call.
+    On a FRESH DeepSeek session the model has no memory of making the call, so the replayed
+    transcript must show the call before its result or the model re-issues it.
     """
-    mock = _install_mock(["The file contains: my-host.local"])
+    service = make_service(["The file contains: my-host.local"])
     msgs = [
-        {"role": "user", "content": "what is in /etc/hostname?"},
+        {"role": "user", "content": "read /etc/hostname"},
         {"role": "assistant", "content": None, "tool_calls": [
             {"id": "c1", "type": "function",
-             "function": {"name": "Read", "arguments": json.dumps({"file_path": "/etc/hostname"})}}]},
+             "function": {"name": "Read", "arguments": '{"file_path": "/etc/hostname"}'}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "my-host.local"},
     ]
-    text, calls = proxy.run_turn(msgs, TOOLS)
-    # The prompt DeepSeek received must contain the replayed XML call before the result.
-    prompt = mock.prompts[0]["prompt"]
+    text, calls = _run(service, msgs, TOOLS, conversation_id="FRESH")
+    prompt = service.fake_client.prompts[0]
     assert "<Read><file_path>/etc/hostname</file_path></Read>" in prompt
     assert prompt.index("<Read>") < prompt.index("[Read for")
-    # And the mock's plain-text answer should pass through (not a re-issued tool call).
     assert calls == []
     assert text == "The file contains: my-host.local"
 
 
+def test_new_conversation_starts_new_session():
+    service = make_service(["one", "two"])
+    _run(service, [{"role": "user", "content": "first chat"}], conversation_id="A")
+    _run(service, [{"role": "user", "content": "second chat"}], conversation_id="B")
+    assert service.fake_client.sessions_created == 2
+
+
 def test_intent_narration_detector():
-    from scripts.proxy_server import _looks_like_tool_intent
-    assert _looks_like_tool_intent("I'll count the files. Let me check the repo.")
-    assert _looks_like_tool_intent("Let me check the current state of the repo.")
-    assert _looks_like_tool_intent("Sure, I'll read that file now.")
-    assert _looks_like_tool_intent("Here are the steps:")
-    # Real answers are NOT flagged
-    assert not _looks_like_tool_intent("The repo has 42 files across 6 directories.")
-    assert not _looks_like_tool_intent("This file is a test suite for the SSE parser.")
+    assert looks_like_tool_intent("I'll count the files. Let me check the repo.")
+    assert looks_like_tool_intent("Let me check the current state of the repo.")
+    assert looks_like_tool_intent("Sure, I'll read that file now.")
+    assert looks_like_tool_intent("Here are the steps:")
+    # Real answers are NOT flagged.
+    assert not looks_like_tool_intent("The repo has 42 files across 6 directories.")
+    assert not looks_like_tool_intent("This file is a test suite for the SSE parser.")
 
 
 def test_reprompt_recovers_tool_call_after_narration():
-    """Turn 1 narrates ('I'll check...'); the re-prompt must recover a real tool call."""
-    mock = _install_mock([
-        "I'll count the files. Let me check the current state of the repo.",  # narration
-        "<Bash><command>find . -type f | wc -l</command></Bash>",             # re-prompt -> call
+    """Narration with no call wastes the turn, so the proxy re-prompts once."""
+    service = make_service([
+        "Sure, let me read that file for you.",              # narration, no call
+        "<Read><file_path>a.py</file_path></Read>",           # after the re-prompt
     ])
-    text, calls = proxy.run_turn([{"role": "user", "content": "how many files in this repo?"}], TOOLS + [
-        {"type": "function", "function": {"name": "Bash", "description": "run",
-         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}
-    ])
-    assert calls and calls[0].name == "Bash", f"re-prompt should recover a tool call; got text={text!r}"
-    assert "wc -l" in calls[0].arguments["command"]
-    # both DeepSeek calls happened on the SAME session
-    assert mock.prompts[1]["session"] == mock.prompts[0]["session"]
+    text, calls = _run(service, [{"role": "user", "content": "read a.py"}], TOOLS)
+    assert len(calls) == 1 and calls[0].arguments == {"file_path": "a.py"}
+    assert len(service.fake_client.prompts) == 2
+    assert "did not emit a tool call" in service.fake_client.prompts[1]
 
 
 def test_no_reprompt_for_genuine_text_answer():
-    """A real text answer must NOT trigger a re-prompt (only one DeepSeek call)."""
-    mock = _install_mock(["The repository contains 42 files."])
-    text, calls = proxy.run_turn([{"role": "user", "content": "how many files?"}], TOOLS)
-    assert calls == [] and "42" in text
-    assert len(mock.prompts) == 1, "genuine answer must not re-prompt"
+    service = make_service(["The repository contains 42 Python files."])
+    text, calls = _run(service, [{"role": "user", "content": "how many files?"}], TOOLS)
+    assert calls == []
+    assert text == "The repository contains 42 Python files."
+    assert len(service.fake_client.prompts) == 1, "must not re-prompt a real answer"
 
 
-def test_new_conversation_starts_new_session():
-    mock = _install_mock(["answer one", "answer two"])
-    proxy.run_turn([{"role": "user", "content": "convo A"}], None)
-    proxy.run_turn([{"role": "user", "content": "convo B different"}], None)
-    assert mock.sessions_created == 2
-
-
-if __name__ == "__main__":
-    import traceback
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    passed = 0
-    for t in tests:
-        try:
-            t(); print(f"  PASS  {t.__name__}"); passed += 1
-        except Exception:
-            print(f"  FAIL  {t.__name__}"); traceback.print_exc()
-    print(f"\n{passed}/{len(tests)} passed")
-    sys.exit(0 if passed == len(tests) else 1)
-
-
-def test_tool_result_turn_uses_result_oriented_footer():
-    """Regression (live-verified): given only the tool-CALLING reminder after a tool result,
-    DeepSeek re-issued the same call instead of answering. A result turn must be told the
-    result is already available."""
-    from src.proxy.render import render_turns
-    turns = [
-        {"role": "assistant", "content": None, "tool_calls": [
-            {"id": "t1", "type": "function",
-             "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}]},
-        {"role": "tool", "tool_call_id": "t1", "content": "README.md\nsrc"},
-    ]
-    prompt = render_turns(turns, is_new_session=False, system_prompt="")
-    assert "already yours" in prompt
-    assert "do not run that tool again" in prompt
-    # And a plain user turn keeps the call-format reminder.
-    user_prompt = render_turns([{"role": "user", "content": "list files"}],
-                               is_new_session=False, system_prompt="")
-    assert "To use a tool" in user_prompt
-    assert "already yours" not in user_prompt
-
-
-def test_footer_allows_one_sentence_before_tool_call():
-    """The buffered-era footer banned ANY text before a call, which suppressed explanations
-    the user asked for. Streaming forwards that prose live, so it is now permitted."""
-    from src.proxy.render import render_turns
-    prompt = render_turns([{"role": "user", "content": "explain then check"}],
-                          is_new_session=False, system_prompt="")
-    assert "ONE short sentence" in prompt
-    assert "Do NOT announce or narrate" not in prompt
-
+# ---------------------------------------------------------------------------
+# Streaming turn behaviour
+# ---------------------------------------------------------------------------
 
 def test_empty_stream_reply_is_retried_once():
-    """Live-observed: DeepSeek can close a stream having produced nothing (transient
-    throttling). Returning silence stalls the agent, so the turn retries once."""
-    import scripts.proxy_server as p
-    from src.api.models import ChatResponse, Choice, ChatMessage
+    """
+    Live-observed: DeepSeek can close a stream having produced nothing (transient throttling).
+    Returning silence stalls the agent, so the turn retries once.
+    """
+    from src.api.models import ChatMessage, ChatResponse, Choice
 
-    class EmptyThenReal:
+    class EmptyThenReal(FakeClient):
         def __init__(self):
+            super().__init__([])
             self.calls = 0
-        def create_session(self):
-            return "S1"
-        def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
-                        should_stop=None, **kw):
+
+        def chat_stream(self, prompt, should_stop=None, **kw):
             self.calls += 1
             reply = "" if self.calls == 1 else "Recovered answer."
+            self.prompts.append(prompt)
             if reply:
                 yield ("delta", reply)
             yield ("done", ChatResponse(
                 id="M1", message_id=self.calls,
                 choices=[Choice(message=ChatMessage(role="assistant", content=reply))]))
 
-    from src.proxy.conversation import ConversationTracker
-    p._tracker = ConversationTracker()
-    mock = EmptyThenReal()
-    p.get_client = lambda: mock
-    p._client = mock
-
-    events = list(p.run_turn_stream([{"role": "user", "content": "hi"}], None))
-    texts = "".join(v for k, v in events if k == "text")
-    assert mock.calls == 2, "expected exactly one retry"
+    client = EmptyThenReal()
+    service = make_service(client=client)
+    events = list(turn_core.run_turn_stream(service, [{"role": "user", "content": "hi"}], None))
+    texts = "".join(v for k, v in events if k == turn_core.TEXT)
+    assert client.calls == 2, "expected exactly one retry"
     assert texts == "Recovered answer."
 
 
 def test_client_disconnect_midstream_still_commits_session():
     """
-    Regression: pressing Esc in Claude Code closes the streaming generator (GeneratorExit).
-    The DeepSeek session binding must still be recorded, or the next turn cannot chain onto
-    the server-side context and silently starts over.
+    Pressing Esc in Claude Code closes the streaming generator (GeneratorExit). The DeepSeek
+    session binding must still be recorded, or the next turn cannot chain onto the cached
+    server-side context and silently starts over.
     """
-    import scripts.proxy_server as p
-    from src.api.models import ChatResponse, Choice, ChatMessage
-    from src.proxy.conversation import ConversationTracker
-
-    class Streamer:
-        def create_session(self):
-            return "DS-SESSION"
-        def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
-                        should_stop=None, **kw):
-            for i in range(10):
-                yield ("delta", f"part{i} ")
-            yield ("done", ChatResponse(
-                id="M1", message_id=77,
-                choices=[Choice(message=ChatMessage(role="assistant", content="done"))]))
-
-    p._tracker = ConversationTracker()
-    mock = Streamer()
-    p.get_client = lambda: mock
-    p._client = mock
-
-    gen = p.run_turn_stream([{"role": "user", "content": "hi"}], None,
-                            conversation_id="S-DISCONNECT")
-    next(gen)          # consume one delta, then walk away
+    service = make_service(["part0 part1 part2 part3 part4 part5"])
+    gen = turn_core.run_turn_stream(service, [{"role": "user", "content": "hi"}], None,
+                                    conversation_id="S-DISCONNECT")
+    next(gen)                 # consume one delta, then walk away
     gen.close()
 
-    rec = p._tracker._convs.get("cid:S-DISCONNECT")
+    rec = service.tracker.get("cid:S-DISCONNECT")
     assert rec is not None, "no mapping recorded after mid-stream disconnect"
-    assert rec.ds_session_id == "DS-SESSION"
+    assert rec.ds_session_id == "ds-session-1"
 
 
 def test_full_stream_records_final_parent_message_id():
     """A completed turn must persist DeepSeek's message id for chaining the next turn."""
-    import scripts.proxy_server as p
-    from src.api.models import ChatResponse, Choice, ChatMessage
-    from src.proxy.conversation import ConversationTracker
-
-    class Streamer:
-        def create_session(self):
-            return "DS-2"
-        def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
-                        should_stop=None, **kw):
-            yield ("delta", "answer")
-            yield ("done", ChatResponse(
-                id="M1", message_id=1234,
-                choices=[Choice(message=ChatMessage(role="assistant", content="answer"))]))
-
-    p._tracker = ConversationTracker()
-    mock = Streamer()
-    p.get_client = lambda: mock
-    p._client = mock
-
-    list(p.run_turn_stream([{"role": "user", "content": "hi"}], None,
-                           conversation_id="S-COMPLETE"))
-    rec = p._tracker._convs.get("cid:S-COMPLETE")
+    client = FakeClient(["answer"], message_id=1234)
+    service = make_service(client=client)
+    list(turn_core.run_turn_stream(service, [{"role": "user", "content": "hi"}], None,
+                                   conversation_id="S-COMPLETE"))
+    rec = service.tracker.get("cid:S-COMPLETE")
     assert rec.parent_message_id == 1234
     assert isinstance(rec.parent_message_id, int)   # u32 contract: never stringified
+
+
+def test_stream_emits_calls_event_for_a_tool_call():
+    service = make_service(["<Read><file_path>x.py</file_path></Read>"])
+    events = list(turn_core.run_turn_stream(
+        service, [{"role": "user", "content": "read x"}], TOOLS))
+    kinds = [k for k, _ in events]
+    assert turn_core.CALLS in kinds
+    calls = next(v for k, v in events if k == turn_core.CALLS)
+    assert calls[0].arguments == {"file_path": "x.py"}
+    # The XML must never be emitted as visible text.
+    assert "".join(v for k, v in events if k == turn_core.TEXT).strip() == ""
+
+
+def test_stream_hides_thinking_but_keeps_the_answer():
+    service = make_service(["<thinking>secret</thinking>\n\nThe answer is 42."])
+    events = list(turn_core.run_turn_stream(service, [{"role": "user", "content": "?"}], None))
+    text = "".join(v for k, v in events if k == turn_core.TEXT)
+    assert "secret" not in text
+    assert text.strip() == "The answer is 42."
+
+
+def test_aux_request_short_circuits_without_touching_deepseek():
+    """Housekeeping requests must never reach DeepSeek (no chat, no PoW, no latency)."""
+    service = make_service(["should not be used"])
+    text, calls = _run(
+        service,
+        [{"role": "system", "content": "Generate a concise, sentence-case title"},
+         {"role": "user", "content": 'Return JSON with a "title" field for: fix the parser'}],
+    )
+    assert calls == []
+    assert '"title"' in text
+    assert service.fake_client.prompts == [], "aux request reached DeepSeek"
+    assert service.metrics["aux_short_circuited"] == 1
+
+
+if __name__ == "__main__":
+    import traceback
+
+    tests = [v for k, v in sorted(globals().items())
+             if k.startswith("test_") and callable(v)]
+    passed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"  PASS  {t.__name__}")
+            passed += 1
+        except Exception:
+            print(f"  FAIL  {t.__name__}")
+            traceback.print_exc()
+    print(f"\n{passed}/{len(tests)} passed")

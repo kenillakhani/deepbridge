@@ -52,9 +52,9 @@ def test_anthropic_to_internal_preserves_attachments():
 # ---- end-to-end upload wiring ----
 
 def test_run_turn_uploads_image_and_routes_vision():
-    import scripts.proxy_server as proxy
     from src.api.models import ChatResponse, Choice, ChatMessage
-    from src.proxy.conversation import ConversationTracker
+    from src.deepbridge.core import turn as turn_core
+    from tests.helpers import make_service
 
     captured = {}
 
@@ -75,14 +75,12 @@ def test_run_turn_uploads_image_and_routes_vision():
             return ChatResponse(id="1", message_id=1,
                 choices=[Choice(message=ChatMessage(role="assistant", content="A red apple on a table."))])
 
-    proxy.get_client = lambda: MockClient()
-    proxy._client = MockClient()
-    proxy._tracker = ConversationTracker()
+    service = make_service(client=MockClient())
 
     messages = [{"role": "user", "content": "what is in this image?",
                  "attachments": [{"kind": "image", "media_type": "image/png",
                                   "data": _B64, "filename": "photo.png"}]}]
-    text, calls = proxy.run_turn(messages, None)
+    text, calls = turn_core.run_turn(service, messages, None)
 
     # uploaded as vision, forked
     assert captured["uploaded"]["vision"] is True
@@ -94,9 +92,9 @@ def test_run_turn_uploads_image_and_routes_vision():
 
 
 def test_run_turn_pdf_uses_ocr_not_vision():
-    import scripts.proxy_server as proxy
     from src.api.models import ChatResponse, Choice, ChatMessage
-    from src.proxy.conversation import ConversationTracker
+    from src.deepbridge.core import turn as turn_core
+    from tests.helpers import make_service
 
     captured = {}
 
@@ -115,23 +113,21 @@ def test_run_turn_pdf_uses_ocr_not_vision():
             return ChatResponse(id="1", message_id=1,
                 choices=[Choice(message=ChatMessage(role="assistant", content="This PDF is an invoice."))])
 
-    proxy.get_client = lambda: MockClient()
-    proxy._client = MockClient()
-    proxy._tracker = ConversationTracker()
+    service = make_service(client=MockClient())
 
     messages = [{"role": "user", "content": "summarize this pdf",
                  "attachments": [{"kind": "document", "media_type": "application/pdf",
                                   "data": _B64, "filename": "doc.pdf"}]}]
-    proxy.run_turn(messages, None)
+    turn_core.run_turn(service, messages, None)
     assert captured["vision_arg"] is False   # documents don't fork to vision
     assert captured["model_type"] == "default"
     assert captured["ref"] == ["doc_9"]
 
 
 def test_run_turn_upload_failure_falls_back_to_text():
-    import scripts.proxy_server as proxy
     from src.api.models import ChatResponse, Choice, ChatMessage
-    from src.proxy.conversation import ConversationTracker
+    from src.deepbridge.core import turn as turn_core
+    from tests.helpers import make_service
 
     class MockSession:
         def upload_image(self, *a, **k): return {"error": "file parse timeout"}
@@ -145,13 +141,11 @@ def test_run_turn_upload_failure_falls_back_to_text():
             return ChatResponse(id="1", message_id=1,
                 choices=[Choice(message=ChatMessage(role="assistant", content="I couldn't see an image."))])
 
-    proxy.get_client = lambda: MockClient()
-    proxy._client = MockClient()
-    proxy._tracker = ConversationTracker()
+    service = make_service(client=MockClient())
 
     messages = [{"role": "user", "content": "what is this?",
                  "attachments": [{"kind": "image", "media_type": "image/png", "data": _B64, "filename": "x.png"}]}]
-    text, calls = proxy.run_turn(messages, None)
+    text, calls = turn_core.run_turn(service, messages, None)
     assert text  # still returns a text answer, no crash
 
 

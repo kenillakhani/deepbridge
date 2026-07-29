@@ -2,7 +2,7 @@ import json
 import uuid
 import logging
 from typing import Callable, Iterator, Optional
-from src.network.session import PersistentSession
+from src.network.transport import PersistentSession
 from src.api.sse_parser import parse_stream, StreamAccumulator
 from src.api.models import ChatResponse, Choice, ChatMessage
 

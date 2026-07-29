@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.api.client import DeepSeekClient
 from src.api.sse_parser import StreamAccumulator
-from src.network.session import _json_error_code
+from src.network.transport import _json_error_code
 
 
 # ---------------------------------------------------------------------------

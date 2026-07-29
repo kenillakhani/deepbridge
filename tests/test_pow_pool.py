@@ -8,7 +8,7 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.network.session import PoWPool, _pow_expire_at_ms
+from src.network.pow_pool import PoWPool, _pow_expire_at_ms
 
 
 def _token(expire_at_ms):

@@ -116,6 +116,7 @@ class ConversationTracker:
                  store: Optional[ConversationStore] = None):
         self._convs: Dict[str, _Conversation] = {}
         self._lock = threading.Lock()
+        self.ttl = ttl          # public: reported by /sessions
         self._ttl = ttl
         self._max = max_conversations
         self._store = store
@@ -253,6 +254,16 @@ class ConversationTracker:
         """Release the durable store (called on proxy shutdown)."""
         if self._store is not None:
             self._store.close()
+
+    def size(self) -> int:
+        """Number of tracked conversations (public accessor for health reporting)."""
+        with self._lock:
+            return len(self._convs)
+
+    def get(self, key: str) -> Optional[_Conversation]:
+        """Look up one conversation record, or None. Public accessor for tests/ops."""
+        with self._lock:
+            return self._convs.get(key)
 
     def list_conversations(self) -> List[Dict[str, Any]]:
         """
