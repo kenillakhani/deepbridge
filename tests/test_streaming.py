@@ -215,3 +215,57 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"  FAIL  {t.__name__}: {e}")
     print(f"\n{passed}/{len(tests)} passed")
+
+
+def test_rate_limit_hint_is_surfaced_not_treated_as_empty():
+    """
+    Regression found in live logs: DeepSeek reports throttling as an `event: hint` whose data
+    is {"type":"error","content":"Messages too frequent...","finish_reason":
+    "rate_limit_reached"}. The `event:` line is metadata we skip, so the payload used to parse
+    as an EMPTY stream — the caller then saw silence and retried straight back into the limit.
+    """
+    from src.api.sse_parser import parse_stream
+
+    body = (
+        'event: ready\ndata: {"request_message_id":3,"response_message_id":4}\n\n'
+        'event: hint\ndata: {"type":"error","content":"Messages too frequent. Try again '
+        'later.","clear_response":true,"finish_reason":"rate_limit_reached"}\n\n'
+        'event: close\ndata: {"click_behavior":"retry","auto_resume":false}\n\n'
+    )
+    parsed = parse_stream(body)
+    assert parsed.error == "Messages too frequent. Try again later."
+    assert parsed.finish_reason == "rate_limit_reached"
+    assert parsed.content == ""
+
+
+def test_rate_limited_stream_reports_reason_and_does_not_retry():
+    """A stated rate limit must reach the user as text, and must not be retried."""
+    import sys as _sys
+    import os as _os
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    from src.deepbridge.core import turn as turn_core
+    from tests.helpers import make_service
+    from src.api.models import ChatMessage, ChatResponse, Choice
+
+    class RateLimited:
+        def __init__(self):
+            self.calls = 0
+        def create_session(self):
+            return "ds-rl"
+        def chat_stream(self, prompt, should_stop=None, **kw):
+            self.calls += 1
+            # Mirrors what DeepSeekClient yields for a stated refusal: id="error".
+            yield ("done", ChatResponse(
+                id="error", message_id=None,
+                choices=[Choice(message=ChatMessage(
+                    role="assistant",
+                    content="[DeepSeek rate limit] Messages too frequent. Try again later."))]))
+
+    client = RateLimited()
+    service = make_service(client=client)
+    events = list(turn_core.run_turn_stream(
+        service, [{"role": "user", "content": "hi"}], None, conversation_id="S-RL"))
+    text = "".join(v for k, v in events if k == turn_core.TEXT)
+    assert "rate limit" in text.lower()
+    assert client.calls == 1, "a stated rate limit must NOT be retried"
+    assert service.metrics["deepseek_refusals"] == 1

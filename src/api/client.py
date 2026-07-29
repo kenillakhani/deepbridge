@@ -17,6 +17,25 @@ def _error_response(text: str) -> ChatResponse:
     )
 
 
+def _rate_limited_response(parsed) -> ChatResponse:
+    """
+    Turn a stated DeepSeek refusal into assistant text the user can act on.
+
+    `id="error"` marks it as not-a-real-turn so the caller does not chain
+    parent_message_id onto it, and does not treat it as an empty reply to retry.
+    """
+    if parsed.finish_reason == "rate_limit_reached":
+        text = ("[DeepSeek rate limit] " + (parsed.error or "Messages too frequent.") +
+                " Wait a moment and send again — the conversation is preserved.")
+    else:
+        text = f"[DeepSeek error] {parsed.error}"
+    return ChatResponse(
+        id="error",
+        message_id=None,
+        choices=[Choice(message=ChatMessage(role="assistant", content=text))],
+    )
+
+
 def _biz_error(chunk: bytes) -> Optional[str]:
     """Describe a DeepSeek JSON error body, or None when the chunk is an SSE stream."""
     if not chunk:
@@ -191,12 +210,11 @@ class DeepSeekClient:
         parsed = parsed or acc.finish()
 
         if parsed.error:
-            logger.error("stream error: %s", parsed.error)
-        if not parsed.content and not parsed.thinking:
-            # DeepSeek occasionally closes the stream having produced nothing (transient
-            # throttling under rapid successive requests). Returning silence would make the
-            # agent see an empty assistant turn and stall, so surface it as a retryable
-            # condition the caller can act on.
+            logger.error("stream error: %s (finish_reason=%s)",
+                         parsed.error, parsed.finish_reason)
+        if not parsed.content and not parsed.thinking and not parsed.error:
+            # Closed having produced nothing, with no stated reason. Log the raw head so the
+            # cause is diagnosable rather than guessed at.
             logger.warning("empty streamed response (msg_id=%s) raw head: %r",
                            parsed.message_id, raw_head[:400])
 
@@ -205,6 +223,13 @@ class DeepSeekClient:
 
         logger.info("chat stream done (msg_id=%s content_len=%d thinking_len=%d stopped=%s)",
                     parsed.message_id, len(parsed.content), len(parsed.thinking), stopped)
+
+        # A stated refusal (notably rate limiting) must reach the user as text. Retrying it
+        # would hit the same limit, and returning silence makes the agent stall on an empty
+        # turn — so report the reason DeepSeek gave and let the user decide to wait.
+        if parsed.error and not parsed.content:
+            yield ("done", _rate_limited_response(parsed))
+            return
 
         yield ("done", ChatResponse(
             id=str(parsed.message_id or uuid.uuid4()),

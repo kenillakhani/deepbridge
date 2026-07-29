@@ -53,6 +53,9 @@ class ParsedResponse:
     message_id: Optional[Any] = None
     finished: bool = False
     error: Optional[str] = None
+    # Set when DeepSeek states WHY it stopped — notably "rate_limit_reached", which the
+    # caller must treat as back-off-and-report rather than an empty reply to retry.
+    finish_reason: Optional[str] = None
     search_results: List[dict] = field(default_factory=list)
 
 
@@ -69,6 +72,7 @@ class _State:
         self.message_id: Optional[Any] = None
         self.finished: bool = False
         self.error: Optional[str] = None
+        self.finish_reason: Optional[str] = None
         self.search_results: List[dict] = []
 
     def emit_fragment(self, ftype: Optional[str], text: str) -> None:
@@ -96,6 +100,7 @@ class _State:
             message_id=self.message_id,
             finished=self.finished,
             error=self.error,
+            finish_reason=self.finish_reason,
             search_results=self.search_results,
         )
 
@@ -135,6 +140,17 @@ def _apply_event(state: _State, obj: dict) -> bool:
     """
     if obj.get("__done__"):
         state.finished = True
+        return True
+
+    # (0) A top-level `hint` error. DeepSeek reports rate limiting and similar refusals as
+    #     an `event: hint` whose data is {"type":"error","content":"Messages too frequent.
+    #     Try again later.","finish_reason":"rate_limit_reached"}. The `event:` line itself is
+    #     metadata we skip, so without this the payload looked like an anonymous object and
+    #     the stream parsed as EMPTY — the caller then saw silence and retried straight back
+    #     into the same limit. Surfacing it lets the caller report the real reason and back off.
+    if obj.get("type") == "error" and "v" not in obj:
+        state.error = str(obj.get("content") or json.dumps(obj))[:500]
+        state.finish_reason = obj.get("finish_reason")
         return True
 
     v = obj.get("v")

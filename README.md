@@ -17,7 +17,7 @@
 ![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?style=for-the-badge&logo=playwright&logoColor=white)
 ![curl_cffi](https://img.shields.io/badge/curl__cffi-Chrome_TLS-FF6C37?style=for-the-badge)
 ![Flask](https://img.shields.io/badge/Flask-waitress-000000?style=for-the-badge&logo=flask&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-83_passing-brightgreen?style=for-the-badge)
+![Tests](https://img.shields.io/badge/tests-148_passing-brightgreen?style=for-the-badge)
 
 <br/>
 
@@ -161,31 +161,58 @@ only for login, PoW, and file upload — not for every message.
 
 ## Project structure
 
+Layered so each piece has one job, and nothing depends on global state: a `ProxyService`
+holds the collaborators and `create_app(service)` wires the HTTP surface, so an app can be
+built over a temp store with a fake DeepSeek client (which is how the tests run — no
+browser, no monkey-patching).
+
 ```
 scripts/
-  proxy_server.py      # the proxy: routes, run_turn, aux/attachment handling, SSE
+  proxy_server.py      # entrypoint only: build service + app, warm up, serve (110 lines)
+  sessions.py          # CLI: inspect / export / forget session mappings
   switch_provider.py   # toggle Claude Code between Claude and DeepBridge
 
-src/proxy/
-  anthropic_api.py     # Anthropic ⇄ internal translation · session id · image blocks
-  aux_requests.py      # detect + locally answer Claude Code's background requests
-  tool_filter.py       # trim 300–400 tools to the relevant subset
-  tool_protocol.py     # XML tool-teaching prompt + tool-call parser (XML & JSON)
-  conversation.py      # map stateless requests → one stateful DeepSeek session
+src/deepbridge/
+  service.py           # ProxyService: tracker, lazy DeepSeek client, metrics, health
+  app.py               # create_app(service) → Flask; error handlers; /v1/v1 collapse
+  api/
+    anthropic.py       # POST /v1/messages (the Claude Code path) · count_tokens
+    openai.py          # POST /v1/chat/completions · /v1/models · OpenAI SSE framing
+    ops.py             # /health (503 until ready) · GET+DELETE /sessions
+  core/
+    turn.py            # THE translation core: run_turn / run_turn_stream
+    recovery.py        # weak-model recovery: narration-without-a-call, empty stream
+    attachments.py     # upload images (vision fork) / PDFs, collect ref_file_ids
+    debug.py           # optional prompt dumps, redacted + rotated
+
+src/proxy/             # format translation (no I/O)
+  anthropic_api.py     # Anthropic ⇄ internal · session id · image blocks · SSE events
+  tool_protocol.py     # tiered XML tool prompt + schema-aware tool-call parser
+  conversation.py      # stateless requests → one stateful DeepSeek chat (resume)
+  store.py             # SQLite persistence for the resume mapping (+ JSON export)
   render.py            # fold new turns into one DeepSeek prompt
+  tool_filter.py       # trim 300–400 tools to the relevant subset
+  aux_requests.py      # detect + locally answer Claude Code's background requests
+
 src/api/
-  client.py            # DeepSeekClient — build completion payload, parse SSE
-  sse_parser.py        # DeepSeek web p/v/o SSE patch-stream parser
+  client.py            # DeepSeekClient: chat() and chat_stream() (incremental)
+  sse_parser.py        # DeepSeek's p/v/o patch-stream parser (+ rate-limit hints)
   models.py            # response dataclasses
+
 src/network/
-  session.py           # PersistentSession · PoW pool · image upload · auth recovery
+  transport.py         # thread ownership (per-call reply queues) + auth/PoW recovery
+  browser_session.py   # Playwright: login, auth token, chat sessions, uploads
+  pow_pool.py          # pre-solved Proof-of-Work token pool
   pow.py               # PoW solving (browser WASM worker + CDP fallback)
+  session.py           # re-export shim for the three modules above
   tls.py               # curl_cffi Chrome TLS session
+
 src/browser/           # persistent Chromium profile + automated login
 src/anti_detection/    # fingerprint spoofing + Chrome-shaped headers
 config/settings.py     # login, server, resume TTL, timeouts (from .env)
-scripts/sessions.py    # inspect / export / forget session mappings
-tests/                 # 132 offline tests
+tests/
+  helpers.py           # build a real service + app around a scripted fake client
+  ...                  # 148 offline tests
 ```
 
 ---
@@ -254,7 +281,8 @@ PYTHONPATH=. DEEPSEEK_DEBUG=1 python scripts/proxy_server.py
 | PoW rejected / a slow request | A stale pooled token is re-solved fresh automatically — transient |
 | Auth error after a long session | The token is refreshed from the live browser on a 401 and retried |
 | `/health` returns 503 | Still warming up (browser login). It flips to 200 when the DeepSeek session is live — useful in a `wait-for` script |
-| Empty reply, then a retry in the log | DeepSeek occasionally closes a stream having produced nothing under rapid back-to-back requests; the turn is retried once automatically |
+| `[DeepSeek rate limit] Messages too frequent` | DeepSeek throttles rapid back-to-back requests. The reason is reported as assistant text instead of silence, and is deliberately **not** retried (that would hit the same limit). Wait a few seconds — the conversation is preserved, so just send again |
+| Empty reply, then a retry in the log | The stream closed with no content and no stated reason; the turn is retried once automatically |
 | Resume started a new chat instead of continuing | Check `scripts/sessions.py show <id>`. If the mapping is gone it was pruned (`CONVERSATION_TTL_SECONDS`) or explicitly forgotten |
 | Reply arrives all at once, not streamed | Something is buffering: check nothing re-adds `Accept-Encoding: gzip` to the completion request — a compressed stream can't be decoded incrementally |
 
@@ -266,6 +294,9 @@ PYTHONPATH=. DEEPSEEK_DEBUG=1 python scripts/proxy_server.py
   change the PoW worker or SSE format at any time, which may require an update here.
 - DeepSeek-V3 via the web is capable but mid-tier; it won't match Claude on the hardest
   multi-step agentic work, and MCP tools surface only when you mention their server.
+- **The free web chat rate-limits rapid requests** ("Messages too frequent"). A long agentic
+  loop fires many turns in quick succession, so expect occasional throttling; DeepBridge
+  reports it as text rather than stalling, and the conversation survives — you just resend.
 - **Binds `127.0.0.1` by default.** The endpoint has no authentication and drives your
   logged-in DeepSeek account, so exposing it on `0.0.0.0` hands that account to anything on
   your network. Override `PROXY_HOST` only with your own auth in front.

@@ -208,6 +208,8 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
             return True
         return False
 
+    refusal = None      # a stated DeepSeek refusal (e.g. rate limit) to report verbatim
+
     try:
         for ev, val in client.chat_stream(
             ctx.prompt, should_stop=(should_stop if tools else None), **ctx.chat_kwargs()
@@ -218,11 +220,22 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
                 if chunk:
                     yield (TEXT, chunk)
             elif val is not None:
-                if val.id != "error" and val.message_id:
+                if val.id == "error":
+                    # DeepSeek stated why it produced nothing (rate limit, etc.). Report it
+                    # rather than retrying into the same condition or returning silence.
+                    refusal = val.choices[0].message.content or ""
+                elif val.message_id:
                     parent = val.message_id
 
-        # DeepSeek sometimes closes a stream having produced nothing (transient throttling
-        # under back-to-back requests). Silence stalls the agent, so retry once.
+        if refusal:
+            logger.warning("DeepSeek refused the request: %s", refusal[:120])
+            service.count("deepseek_refusals")
+            yield (TEXT, refusal)
+            yield (END, refusal)
+            return
+
+        # Closed having produced nothing, with no stated reason: retry once, since this is
+        # usually transient.
         if not raw.strip():
             logger.warning("empty DeepSeek reply — retrying once")
             time.sleep(1.5)
@@ -235,9 +248,18 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
                     chunk = emitter.next_chunk(retry_raw)
                     if chunk:
                         yield (TEXT, chunk)
-                elif val is not None and val.message_id:
-                    parent = val.message_id
+                elif val is not None:
+                    if val.id == "error":
+                        refusal = val.choices[0].message.content or ""
+                    elif val.message_id:
+                        parent = val.message_id
             raw = retry_raw
+            if refusal and not raw.strip():
+                logger.warning("DeepSeek refused on retry: %s", refusal[:120])
+                service.count("deepseek_refusals")
+                yield (TEXT, refusal)
+                yield (END, refusal)
+                return
 
         calls = found["calls"] or (parse_tool_calls(raw, tools) if tools else [])
 
@@ -303,6 +325,11 @@ def run_turn(service, messages, tools, conversation_id=None,
     resp = client.chat(ctx.prompt, **ctx.chat_kwargs())
     raw = resp.choices[0].message.content or ""
     parent = resp.message_id if resp.id != "error" else None
+    if resp.id == "error":
+        # A stated refusal (rate limit, upstream error): report it and do not chain onto it.
+        service.tracker.commit(ctx.plan, ctx.session_id, parent)
+        service.count("deepseek_refusals")
+        return raw, []
     calls = parse_tool_calls(raw, tools) if tools else []
 
     if tools and not calls and recovery.looks_like_tool_intent(raw):
