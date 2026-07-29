@@ -46,16 +46,21 @@
 ## Quick start
 
 ```bash
-git clone <this-repo> && cd deepseek_cffi_bypass
+git clone <this-repo> && cd deepbridge
 
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-playwright install chromium
+./scripts/setup.sh            # creates .venv, installs deps, fetches Chromium
+source .venv/bin/activate
 
 cp .env.example .env          # add your DeepSeek web login (DEEPSEEK_EMAIL / PASSWORD)
 
 PYTHONPATH=. python scripts/proxy_server.py     # → http://localhost:5051
 ```
+
+> **Moved or renamed the project directory?** Run `./scripts/setup.sh --force`.
+> A Python venv hardcodes absolute paths, so it cannot be relocated — a moved venv fails
+> with `bad interpreter: /old/path/.venv/bin/python3`. Rebuilding is the fix; nothing is
+> lost, because the logged-in browser profile lives in `data/` and Chromium is cached
+> outside the project (so you do **not** need to log in again).
 
 ```bash
 curl -s localhost:5051/health
@@ -168,6 +173,7 @@ browser, no monkey-patching).
 
 ```
 scripts/
+  setup.sh             # create/rebuild .venv reproducibly (a venv cannot be moved)
   proxy_server.py      # entrypoint only: build service + app, warm up, serve (110 lines)
   sessions.py          # CLI: inspect / export / forget session mappings
   switch_provider.py   # toggle Claude Code between Claude and DeepBridge
@@ -277,7 +283,8 @@ PYTHONPATH=. DEEPSEEK_DEBUG=1 python scripts/proxy_server.py
 
 | Symptom | Cause / fix |
 |---|---|
-| `model may not exist` in Claude Code | The proxy advertises the `claude-*` ids Claude Code probes; add yours to `_ADVERTISED_MODELS` if different |
+| `bad interpreter: /old/path/.venv/bin/python3` | The venv was created under a different directory name and cannot be relocated. Run `./scripts/setup.sh --force` — you will not need to log in again |
+| `model may not exist` in Claude Code | The proxy advertises the `claude-*` ids Claude Code probes; add yours to `ADVERTISED_MODELS` in `src/deepbridge/api/openai.py` if different |
 | PoW rejected / a slow request | A stale pooled token is re-solved fresh automatically — transient |
 | Auth error after a long session | The token is refreshed from the live browser on a 401 and retried |
 | `/health` returns 503 | Still warming up (browser login). It flips to 200 when the DeepSeek session is live — useful in a `wait-for` script |

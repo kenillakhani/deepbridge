@@ -5,10 +5,17 @@
 # streaming (the proxy would fall back to buffering the whole reply before responding).
 curl-cffi>=0.7,<1.0
 playwright>=1.43,<2.0
-playwright-stealth>=1.0.6,<2.0
 pydantic>=2.5,<3.0
 python-dotenv>=1.0,<2.0
 requests>=2.31,<3.0
 flask>=3.0,<4.0
 waitress>=3.0,<4.0
 pytest>=7.4
+
+# NB: playwright-stealth was listed here but is not installed and not imported
+# anywhere — the fingerprint spoofing is hand-rolled in src/anti_detection/.
+# Removed rather than installed, so a fresh venv matches what the code needs.
+#
+# Recreate the environment with:  ./scripts/setup.sh
+# A venv hardcodes absolute paths, so it CANNOT be moved or renamed — rebuild
+# instead of repairing one whose directory changed.
