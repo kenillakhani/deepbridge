@@ -20,5 +20,40 @@ class Settings:
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
 
+    # --- Conversation / resume ---
+    # How long a Claude Code session -> DeepSeek chat mapping is retained. This is what
+    # makes `claude --resume` work: a returning session id resumes its existing DeepSeek
+    # chat (with all server-side context) instead of starting a new one.
+    #
+    # Default 30 days, NOT one hour. Claude Code sessions are resumed days later — the
+    # earlier 1h TTL silently evicted the mapping overnight, so a next-morning resume
+    # abandoned the DeepSeek chat and lost the whole conversation's context.
+    CONVERSATION_TTL_SECONDS = float(
+        os.getenv("CONVERSATION_TTL_SECONDS", 30 * 24 * 3600))
+    # Cap on retained conversations (LRU-evicted beyond this).
+    MAX_CONVERSATIONS = int(os.getenv("MAX_CONVERSATIONS", 2000))
+
+    # Port the proxy listens on.
+    PROXY_PORT = int(os.getenv("PROXY_PORT", 5051))
+
+    # Interface to bind. Defaults to LOOPBACK, not 0.0.0.0: this endpoint drives a
+    # logged-in DeepSeek account and has no authentication, so binding all interfaces
+    # exposed the account to every device on the LAN. Set PROXY_HOST=0.0.0.0 deliberately
+    # (e.g. to reach it from a container) and put your own auth in front of it.
+    PROXY_HOST = os.getenv("PROXY_HOST", "127.0.0.1")
+
+    # Reject request bodies larger than this (bytes). Claude Code legitimately sends
+    # 100-200KB system prompts, so the cap is generous — it exists to stop a runaway or
+    # malformed client from exhausting memory, since the whole body is buffered.
+    MAX_REQUEST_BYTES = int(os.getenv("MAX_REQUEST_BYTES", 32 * 1024 * 1024))
+
+    # Number of waitress worker threads.
+    SERVER_THREADS = int(os.getenv("SERVER_THREADS", 8))
+
+    # Keep at most this many debug dumps per kind (turn_*/meta_*) when DEEPSEEK_DEBUG=1.
+    # Dumps contain full prompts, so they are both large and sensitive; unbounded growth
+    # filled data/debug indefinitely.
+    DEBUG_KEEP_FILES = int(os.getenv("DEBUG_KEEP_FILES", 200))
+
 
 settings = Settings()

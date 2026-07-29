@@ -20,6 +20,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -120,6 +121,64 @@ class ConversationStore:
             self._conn.executemany(
                 "DELETE FROM conversations WHERE key = ?", [(k,) for k in keys]
             )
+
+    def export_json(self, path: str) -> int:
+        """
+        Write every mapping to a human-readable JSON file; returns the record count.
+
+        SQLite remains the source of truth (atomic writes survive a crash mid-turn), but a
+        JSON snapshot is portable — copy the resume state to another machine, keep a backup
+        before pruning, or inspect it without a sqlite client.
+        """
+        records = self.load_all()
+        payload = {
+            "version": 1,
+            "exported_at": time.time(),
+            "conversations": [
+                {
+                    "key": r.key,
+                    "ds_session_id": r.ds_session_id,
+                    "parent_message_id": r.parent_message_id,
+                    "sent_signatures": r.sent_signatures,
+                    "last_used": r.last_used,
+                }
+                for r in records.values()
+            ],
+        }
+        tmp = f"{path}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, path)   # atomic: never leaves a half-written export in place
+        logger.info("exported %d conversation(s) to %s", len(records), path)
+        return len(records)
+
+    def import_json(self, path: str) -> int:
+        """Load mappings from a JSON export (upsert, so existing rows are updated)."""
+        with open(path) as f:
+            payload = json.load(f)
+        rows = payload.get("conversations", []) if isinstance(payload, dict) else []
+        n = 0
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("key"):
+                continue
+            self.upsert(ConversationRecord(
+                key=row["key"],
+                ds_session_id=row.get("ds_session_id"),
+                parent_message_id=row.get("parent_message_id"),
+                sent_signatures=row.get("sent_signatures") or [],
+                last_used=row.get("last_used") or 0.0,
+            ))
+            n += 1
+        logger.info("imported %d conversation(s) from %s", n, path)
+        return n
+
+    def prune(self, older_than_seconds: float) -> int:
+        """Delete mappings idle longer than `older_than_seconds`; returns rows removed."""
+        cutoff = time.time() - older_than_seconds
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM conversations WHERE last_used < ?", (cutoff,))
+            return cur.rowcount or 0
 
     def close(self) -> None:
         with self._lock:

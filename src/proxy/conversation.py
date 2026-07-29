@@ -108,7 +108,11 @@ class TurnPlan:
 class ConversationTracker:
     """Thread-safe registry mapping opencode conversations to DeepSeek sessions."""
 
-    def __init__(self, ttl: float = 3600.0, max_conversations: int = 256,
+    # Default TTL is 30 days, not an hour: these mappings ARE the resume feature, and
+    # Claude Code sessions get resumed days after they were last touched. A short TTL
+    # silently evicted the mapping overnight, so `claude --resume` abandoned the existing
+    # DeepSeek chat and started a fresh one with no context.
+    def __init__(self, ttl: float = 30 * 24 * 3600.0, max_conversations: int = 2000,
                  store: Optional[ConversationStore] = None):
         self._convs: Dict[str, _Conversation] = {}
         self._lock = threading.Lock()
@@ -244,6 +248,47 @@ class ConversationTracker:
                 break
             n += 1
         return n
+
+    def close(self) -> None:
+        """Release the durable store (called on proxy shutdown)."""
+        if self._store is not None:
+            self._store.close()
+
+    def list_conversations(self) -> List[Dict[str, Any]]:
+        """
+        Snapshot of tracked conversations, newest first — for the /sessions endpoint.
+
+        Exposes the resume mapping so an operator can see which Claude Code session is bound
+        to which DeepSeek chat, and how stale it is.
+        """
+        with self._lock:
+            items = [
+                {
+                    "key": key,
+                    "ds_session_id": c.ds_session_id,
+                    "parent_message_id": c.parent_message_id,
+                    "turns_sent": len(c.sent_signatures),
+                    "last_used": c.last_used,
+                    "idle_seconds": max(0.0, time.time() - c.last_used),
+                }
+                for key, c in self._convs.items()
+            ]
+        items.sort(key=lambda d: d["last_used"], reverse=True)
+        return items
+
+    def forget(self, key: str) -> bool:
+        """
+        Drop one conversation mapping so its next request starts a FRESH DeepSeek chat.
+
+        Used by `DELETE /sessions/<key>` to recover a conversation whose DeepSeek chat has
+        gone bad (server-side context corrupted, or the user wants a clean slate) without
+        restarting the proxy or wiping every other session.
+        """
+        with self._lock:
+            existed = self._convs.pop(key, None) is not None
+            if existed and self._store is not None:
+                self._store.delete([key])
+        return existed
 
     def commit(self, plan: TurnPlan, ds_session_id: str, new_parent_id: Optional[str]) -> None:
         """Record the outcome of a turn so the next request can continue it."""

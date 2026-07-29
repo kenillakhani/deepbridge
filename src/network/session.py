@@ -1,4 +1,5 @@
 import logging
+import os
 import threading
 import queue
 import time
@@ -9,6 +10,10 @@ from typing import Optional, Dict
 from curl_cffi.requests import Session as TLSSession
 
 logger = logging.getLogger(__name__)
+
+# How long to wait for the browser to log in and become usable. Generous, because a first
+# run may require solving an anti-bot challenge by hand in the visible window.
+BROWSER_START_TIMEOUT = float(os.getenv("BROWSER_START_TIMEOUT", "300"))
 
 
 class BrowserSession:
@@ -387,7 +392,9 @@ class PersistentSession:
         self.browser_session = BrowserSession()
         self._worker_ready = threading.Event()
         self._work_q = queue.Queue()
-        self._result_q = queue.Queue()
+        # Set when the browser thread fails to start, so callers get a clear error instead
+        # of blocking forever waiting for a session that will never exist.
+        self._start_error: Optional[BaseException] = None
         # Serializes a whole chat request's browser work (PoW solve / CDP intercept).
         # The CDP-intercept fallback NAVIGATES the shared page; if two chat requests
         # interleave, one navigation destroys the other's JS execution context
@@ -397,7 +404,14 @@ class PersistentSession:
         self._chat_lock = threading.Lock()
         self._worker = threading.Thread(target=self._browser_worker, daemon=True)
         self._worker.start()
-        self._worker_ready.wait()
+        # Bound the wait: a hung login/CAPTCHA used to block startup forever with no
+        # diagnostic. The worker also sets this event on failure (see _browser_worker).
+        if not self._worker_ready.wait(timeout=BROWSER_START_TIMEOUT):
+            raise TimeoutError(
+                f"browser session did not become ready within {BROWSER_START_TIMEOUT}s "
+                "(login or anti-bot challenge may need attention in the browser window)")
+        if self._start_error is not None:
+            raise RuntimeError(f"browser session failed to start: {self._start_error}")
         self._sync_cookies()
         # Pre-solve PoW tokens in the background so most chat requests don't wait 2-4s.
         # The pool's solve runs the Worker solve on the browser thread, under _chat_lock.
@@ -407,22 +421,52 @@ class PersistentSession:
         )
 
     def _browser_worker(self):
-        """Single thread that owns all Playwright calls."""
-        self.browser_session.start()
+        """
+        Single thread that owns all Playwright calls.
+
+        Each work item carries its OWN reply queue, so a result can only ever reach the
+        caller that submitted it (see `_run`).
+        """
+        try:
+            self.browser_session.start()
+        except Exception as e:
+            # Startup failed (login/CAPTCHA/network). Record it and unblock __init__ instead
+            # of hanging forever on _worker_ready.wait().
+            self._start_error = e
+            self._worker_ready.set()
+            logger.error("browser session failed to start: %s", e)
+            return
         self._worker_ready.set()
         while True:
-            fn, args, kwargs = self._work_q.get()
+            item = self._work_q.get()
+            fn, args, kwargs, reply = item
             if fn is None:
                 break
             try:
-                result = fn(*args, **kwargs)
-                self._result_q.put(("ok", result))
+                reply.put(("ok", fn(*args, **kwargs)))
             except Exception as e:
-                self._result_q.put(("err", e))
+                reply.put(("err", e))
 
-    def _run(self, fn, *args, **kwargs):
-        self._work_q.put((fn, args, kwargs))
-        status, payload = self._result_q.get()
+    def _run(self, fn, *args, timeout: Optional[float] = None, **kwargs):
+        """
+        Execute `fn` on the browser thread and return its result.
+
+        Every call gets a PRIVATE reply queue. A single shared result queue was a real
+        correctness bug: results were matched to callers purely by arrival order, so any
+        caller that stopped waiting (a timeout, or a dropped request) left its result behind
+        and every later caller then read the PREVIOUS caller's result — permanently off by
+        one. With concurrent Claude Code requests that meant `create_session()` could hand
+        conversation A the session id belonging to conversation B, cross-wiring two chats.
+        """
+        if self._start_error is not None:
+            raise RuntimeError(f"browser session unavailable: {self._start_error}")
+        reply: queue.Queue = queue.Queue(maxsize=1)
+        self._work_q.put((fn, args, kwargs, reply))
+        try:
+            status, payload = reply.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(
+                f"browser call {getattr(fn, '__name__', fn)} timed out after {timeout}s")
         if status == "err":
             raise payload
         return payload
@@ -638,10 +682,36 @@ class PersistentSession:
     def post(self, url: str, **kwargs):
         return self.request("POST", url, **kwargs)
 
-    def close(self):
+    def close(self, timeout: float = 15.0):
+        """
+        Shut the session down cleanly: stop the PoW refiller, close Playwright ON the browser
+        thread, then join that thread.
+
+        Playwright objects are bound to the thread that created them, so calling
+        `browser_session.stop()` from the caller's thread (as this used to) raised a greenlet
+        error and left the Chromium process running — every restart orphaned another browser
+        holding the shared profile lock. The teardown is therefore submitted as normal work
+        to the browser thread, then the sentinel stops its loop.
+        """
         try:
             self._pow_pool.stop()
         except Exception:
             pass
-        self._work_q.put((None, (), {}))
-        self.browser_session.stop()
+
+        # Close Playwright on the thread that owns it.
+        try:
+            self._run(self.browser_session.stop, timeout=timeout)
+        except Exception as e:
+            logger.warning("browser stop failed: %s", e)
+
+        # Ask the worker loop to exit and wait briefly for it.
+        self._work_q.put((None, (), {}, queue.Queue()))
+        self._worker.join(timeout=5.0)
+        if self._worker.is_alive():
+            logger.warning("browser worker did not exit within timeout")
+
+        try:
+            self.tls_session.close()
+        except Exception:
+            pass
+

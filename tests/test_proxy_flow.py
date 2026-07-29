@@ -262,3 +262,67 @@ def test_empty_stream_reply_is_retried_once():
     texts = "".join(v for k, v in events if k == "text")
     assert mock.calls == 2, "expected exactly one retry"
     assert texts == "Recovered answer."
+
+
+def test_client_disconnect_midstream_still_commits_session():
+    """
+    Regression: pressing Esc in Claude Code closes the streaming generator (GeneratorExit).
+    The DeepSeek session binding must still be recorded, or the next turn cannot chain onto
+    the server-side context and silently starts over.
+    """
+    import scripts.proxy_server as p
+    from src.api.models import ChatResponse, Choice, ChatMessage
+    from src.proxy.conversation import ConversationTracker
+
+    class Streamer:
+        def create_session(self):
+            return "DS-SESSION"
+        def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
+                        should_stop=None, **kw):
+            for i in range(10):
+                yield ("delta", f"part{i} ")
+            yield ("done", ChatResponse(
+                id="M1", message_id=77,
+                choices=[Choice(message=ChatMessage(role="assistant", content="done"))]))
+
+    p._tracker = ConversationTracker()
+    mock = Streamer()
+    p.get_client = lambda: mock
+    p._client = mock
+
+    gen = p.run_turn_stream([{"role": "user", "content": "hi"}], None,
+                            conversation_id="S-DISCONNECT")
+    next(gen)          # consume one delta, then walk away
+    gen.close()
+
+    rec = p._tracker._convs.get("cid:S-DISCONNECT")
+    assert rec is not None, "no mapping recorded after mid-stream disconnect"
+    assert rec.ds_session_id == "DS-SESSION"
+
+
+def test_full_stream_records_final_parent_message_id():
+    """A completed turn must persist DeepSeek's message id for chaining the next turn."""
+    import scripts.proxy_server as p
+    from src.api.models import ChatResponse, Choice, ChatMessage
+    from src.proxy.conversation import ConversationTracker
+
+    class Streamer:
+        def create_session(self):
+            return "DS-2"
+        def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
+                        should_stop=None, **kw):
+            yield ("delta", "answer")
+            yield ("done", ChatResponse(
+                id="M1", message_id=1234,
+                choices=[Choice(message=ChatMessage(role="assistant", content="answer"))]))
+
+    p._tracker = ConversationTracker()
+    mock = Streamer()
+    p.get_client = lambda: mock
+    p._client = mock
+
+    list(p.run_turn_stream([{"role": "user", "content": "hi"}], None,
+                           conversation_id="S-COMPLETE"))
+    rec = p._tracker._convs.get("cid:S-COMPLETE")
+    assert rec.parent_message_id == 1234
+    assert isinstance(rec.parent_message_id, int)   # u32 contract: never stringified

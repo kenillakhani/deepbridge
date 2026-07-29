@@ -32,8 +32,10 @@
 
 | | |
 |---|---|
-| **Two APIs, one backend** | Speaks **OpenAI** (`/v1/chat/completions`) for opencode *and* **Anthropic** (`/v1/messages`) for Claude Code |
-| **Real tool calling** | Teaches DeepSeek a tool protocol, parses its calls, and emits native `tool_calls` / `tool_use` your agent runs |
+| **Real streaming** | Text reaches Claude Code as DeepSeek writes it — token-by-token SSE, not a buffered reply chopped up afterwards |
+| **Real tool calling** | Teaches DeepSeek an XML tool protocol, detects calls mid-stream, and emits native `tool_use` / `tool_calls` your agent runs |
+| **All Claude Code tools** | Every non-MCP tool the client sends is supported, tiered so the coding tools get the prompt budget |
+| **Session resume** | `claude --resume` continues the *same* DeepSeek chat, with its server-side context, across restarts |
 | **Context caching** | Reuses one DeepSeek session per conversation and sends only new turns — DeepSeek caches the rest server-side |
 | **Vision + PDFs** | Uploads images to DeepSeek's **vision** model (true multimodal), PDFs via text extraction |
 | **Low latency** | Background pool pre-solves the anti-bot PoW; agent housekeeping calls are answered locally |
@@ -181,9 +183,43 @@ src/network/
   tls.py               # curl_cffi Chrome TLS session
 src/browser/           # persistent Chromium profile + automated login
 src/anti_detection/    # fingerprint spoofing + Chrome-shaped headers
-config/settings.py     # login + timeouts (from .env)
-tests/                 # 83 offline tests
+config/settings.py     # login, server, resume TTL, timeouts (from .env)
+scripts/sessions.py    # inspect / export / forget session mappings
+tests/                 # 132 offline tests
 ```
+
+---
+
+## Session resume
+
+`claude --resume` picks a conversation back up — and DeepBridge continues the **same
+DeepSeek chat**, so DeepSeek's cached server-side context is reused instead of re-sending
+the history.
+
+It works because Claude Code reuses its session id (`metadata.user_id`) across restarts.
+The proxy persists `session id → (deepseek chat, parent_message_id)` in
+`data/conversations.db` (SQLite, WAL, atomic writes), loads it on startup, and writes it on
+every turn. Killing the proxy mid-conversation and restarting resumes cleanly.
+
+```bash
+python scripts/sessions.py list              # what maps to what, newest first
+python scripts/sessions.py show <session-id> # one mapping in detail
+python scripts/sessions.py forget <id>       # next request starts a FRESH DeepSeek chat
+python scripts/sessions.py export [path]     # JSON snapshot (backup / move machines)
+python scripts/sessions.py import <path>
+python scripts/sessions.py prune --days 30
+```
+
+Or over HTTP while the proxy runs:
+
+```bash
+curl localhost:5051/sessions                 # includes idle_seconds + turns_sent
+curl -X DELETE localhost:5051/sessions/<id>
+```
+
+Mappings are kept for **30 days** by default (`CONVERSATION_TTL_SECONDS`) — long enough to
+resume days later. Use `forget` if a DeepSeek chat ever goes bad and you want a clean slate
+for that conversation only.
 
 ---
 
@@ -192,12 +228,14 @@ tests/                 # 83 offline tests
 Offline, no browser or network needed (the DeepSeek client is mocked):
 
 ```bash
-for t in tests/test_*.py; do python "$t"; done
+PYTHONPATH=. python -m pytest tests/ -q
 ```
 
-Covers SSE parsing, tool-call parsing/translation, session mapping, the full proxy flow,
-the Anthropic endpoint, tool filtering, housekeeping-request handling, the PoW pool, and
-image/PDF handling.
+Covers the incremental streaming path, SSE parsing, tool-call parsing/translation, schema
+coercion, the tiered tool prompt, session mapping and resume (including across a simulated
+restart), browser-thread dispatch under concurrency, the full proxy flow, the Anthropic
+endpoint, tool filtering, housekeeping-request handling, the PoW pool, and image/PDF
+handling.
 
 ---
 
@@ -215,6 +253,10 @@ PYTHONPATH=. DEEPSEEK_DEBUG=1 python scripts/proxy_server.py
 | `model may not exist` in Claude Code | The proxy advertises the `claude-*` ids Claude Code probes; add yours to `_ADVERTISED_MODELS` if different |
 | PoW rejected / a slow request | A stale pooled token is re-solved fresh automatically — transient |
 | Auth error after a long session | The token is refreshed from the live browser on a 401 and retried |
+| `/health` returns 503 | Still warming up (browser login). It flips to 200 when the DeepSeek session is live — useful in a `wait-for` script |
+| Empty reply, then a retry in the log | DeepSeek occasionally closes a stream having produced nothing under rapid back-to-back requests; the turn is retried once automatically |
+| Resume started a new chat instead of continuing | Check `scripts/sessions.py show <id>`. If the mapping is gone it was pruned (`CONVERSATION_TTL_SECONDS`) or explicitly forgotten |
+| Reply arrives all at once, not streamed | Something is buffering: check nothing re-adds `Accept-Encoding: gzip` to the completion request — a compressed stream can't be decoded incrementally |
 
 ---
 
@@ -224,7 +266,13 @@ PYTHONPATH=. DEEPSEEK_DEBUG=1 python scripts/proxy_server.py
   change the PoW worker or SSE format at any time, which may require an update here.
 - DeepSeek-V3 via the web is capable but mid-tier; it won't match Claude on the hardest
   multi-step agentic work, and MCP tools surface only when you mention their server.
-- Single user / single session — not built for concurrent multi-user serving.
+- **Binds `127.0.0.1` by default.** The endpoint has no authentication and drives your
+  logged-in DeepSeek account, so exposing it on `0.0.0.0` hands that account to anything on
+  your network. Override `PROXY_HOST` only with your own auth in front.
+- Single user / single browser session — one Chromium profile, serialized PoW. It handles
+  Claude Code's concurrent requests, but it is not built for multi-user serving.
+- Debug dumps (`DEEPSEEK_DEBUG=1`) contain full prompts — your source, `CLAUDE.md`, tool
+  output. They rotate at `DEBUG_KEEP_FILES`, but treat `data/debug/` as sensitive.
 - Use an account you own and respect DeepSeek's Terms of Service.
 
 ---
