@@ -33,6 +33,7 @@ from src.proxy.tool_protocol import (
     parse_tool_calls,
     to_openai_tool_call,
     strip_thinking,
+    visible_prefix,
 )
 from src.proxy.conversation import ConversationTracker
 from src.proxy.store import ConversationStore
@@ -73,13 +74,12 @@ def get_client():
 # Core translation: run one opencode request against DeepSeek
 # ---------------------------------------------------------------------------
 
-def run_turn(messages, tools, conversation_id=None, model=""):
+def _prepare_turn(messages, tools, conversation_id=None, model=""):
     """
-    Execute one client request against DeepSeek and return
-    (assistant_text, tool_calls) where exactly one is meaningful:
-      - tool_calls non-empty  -> the client should execute them
-      - else assistant_text   -> final text for this turn
-    `conversation_id` (Claude Code's stable session id) keys the session mapping.
+    Shared setup for both the buffered and streaming turn paths.
+
+    Returns either ("aux", text) for a short-circuited auxiliary request, or
+    ("go", ctx) where ctx carries everything needed to talk to DeepSeek.
     """
     # Short-circuit Claude Code's auxiliary requests (title-gen, autocomplete, quota)
     # BEFORE any DeepSeek work — no chat, no PoW, no latency, no output pollution.
@@ -90,11 +90,11 @@ def run_turn(messages, tools, conversation_id=None, model=""):
     aux = aux_requests.classify_and_answer(messages, upstream_system, model=model)
     if aux is not None:
         logger.info("aux request short-circuited (%d chars)", len(aux))
-        return aux, []
+        return "aux", aux
 
-    # Claude Code / opencode with many MCP servers can send 300-400 tools; DeepSeek can't
-    # pick from that many and the catalog drowns the task. Filter to tools relevant to
-    # THIS conversation (all core tools + MCP tools whose server is mentioned).
+    # Claude Code with many MCP servers can send 300-400 tools; DeepSeek can't pick from
+    # that many and the catalog drowns the task. Filter to tools relevant to THIS
+    # conversation (all core tools + MCP tools whose server is mentioned).
     if tools:
         convo_text = " ".join(
             (m.get("content") if isinstance(m.get("content"), str) else "")
@@ -110,7 +110,7 @@ def run_turn(messages, tools, conversation_id=None, model=""):
 
     prompt = render_turns(plan.new_turns, plan.is_new_session, plan.system_prompt)
     if not prompt.strip():
-        return "", []
+        return "aux", ""
 
     client = get_client()
 
@@ -125,6 +125,188 @@ def run_turn(messages, tools, conversation_id=None, model=""):
     # Upload any image/PDF attachments on the new turns and collect ref_file_ids.
     # Images fork to the vision model; PDFs/docs use OCR text extraction.
     ref_file_ids, model_type, extra_headers = _handle_attachments(client, plan.new_turns)
+
+    return "go", {
+        "client": client, "tools": tools, "plan": plan, "prompt": prompt,
+        "session_id": session_id, "parent_id": parent_id,
+        "ref_file_ids": ref_file_ids, "model_type": model_type,
+        "extra_headers": extra_headers, "messages": messages,
+    }
+
+
+def run_turn_stream(messages, tools, conversation_id=None, model=""):
+    """
+    Streaming variant of `run_turn`, yielding events as DeepSeek produces output:
+
+        ("text", delta)   — visible assistant text, safe to show the user now
+        ("calls", calls)  — parsed tool calls; terminal for this turn
+        ("end", text)     — turn finished with plain text; `text` is the full visible text
+
+    Why this exists: the buffered path could only decide "text or tool call" after the
+    ENTIRE DeepSeek reply arrived, so nothing reached the user until the model was done and
+    a mid-reply tool call could not be acted on. Here, text is forwarded as it is written,
+    while `safe_emit_len` holds back anything that might turn out to be a tool call, and the
+    upstream read is abandoned as soon as a complete call is parsed.
+    """
+    kind, payload = _prepare_turn(messages, tools, conversation_id, model)
+    if kind == "aux":
+        yield ("end", payload)
+        return
+
+    ctx = payload
+    client, tools, plan = ctx["client"], ctx["tools"], ctx["plan"]
+    session_id = ctx["session_id"]
+
+    state = {"raw": "", "emitted": 0, "calls": [], "shown": False}
+
+    def safe_visible(raw, tls):
+        """Visible text for `raw`, with tool XML / thinking / partial tags withheld."""
+        return visible_prefix(raw, tls or [])
+
+    def emit(raw):
+        """Yield the not-yet-sent portion of `raw`'s visible text, or None if nothing new.
+
+        Leading whitespace-only output (left where a <thinking> block was stripped) is held
+        back so the client's first delta is real content.
+        """
+        vis = safe_visible(raw, tools)
+        if len(vis) <= state["emitted"]:
+            return None
+        chunk = vis[state["emitted"]:]
+        state["emitted"] = len(vis)
+        if state["shown"]:
+            return chunk
+        if not chunk.strip():
+            return None
+        state["shown"] = True
+        return chunk.lstrip()
+
+    def _should_stop(full_text):
+        """Stop reading upstream once a complete tool call exists."""
+        if not tools:
+            return False
+        calls = parse_tool_calls(full_text, tools)
+        if calls:
+            state["calls"] = calls
+            return True
+        return False
+
+    stream = client.chat_stream(
+        ctx["prompt"],
+        chat_session_id=session_id,
+        parent_message_id=ctx["parent_id"],
+        thinking_enabled=False,
+        search_enabled=False,
+        ref_file_ids=ctx["ref_file_ids"] or None,
+        model_type=ctx["model_type"],
+        extra_headers=ctx["extra_headers"] or None,
+        should_stop=_should_stop if tools else None,
+    )
+
+    final_resp = None
+    for ev, val in stream:
+        if ev == "delta":
+            state["raw"] += val
+            # Emit only what is safe to show: no tool-call XML, no <thinking>, no partial
+            # tag. `visible_prefix` REMOVES interior thinking blocks, so progress is tracked
+            # by the length of visible text produced rather than a raw offset.
+            chunk = emit(state["raw"])
+            if chunk:
+                yield ("text", chunk)
+        else:
+            final_resp = val
+
+    raw = state["raw"]
+    new_parent = final_resp.message_id if (final_resp and final_resp.id != "error") else None
+
+    # DeepSeek sometimes closes a stream having produced nothing (transient throttling when
+    # requests arrive back-to-back). An empty assistant turn stalls the agent, so retry once
+    # on the same session after a short pause rather than returning silence.
+    if not raw.strip() and not (final_resp and final_resp.id == "error"):
+        logger.warning("empty DeepSeek reply — retrying once")
+        time.sleep(1.5)
+        retry_raw = ""
+        for ev, val in client.chat_stream(
+                ctx["prompt"], chat_session_id=session_id,
+                parent_message_id=ctx["parent_id"], thinking_enabled=False,
+                search_enabled=False,
+                ref_file_ids=ctx["ref_file_ids"] or None,
+                model_type=ctx["model_type"],
+                extra_headers=ctx["extra_headers"] or None,
+                should_stop=_should_stop if tools else None):
+            if ev == "delta":
+                retry_raw += val
+                chunk = emit(retry_raw)
+                if chunk:
+                    yield ("text", chunk)
+            elif val is not None:
+                new_parent = val.message_id or new_parent
+        raw = retry_raw
+
+    calls = state["calls"] or (parse_tool_calls(raw, tools) if tools else [])
+
+    # Weak-model recovery: the model narrated an action instead of calling a tool.
+    if tools and not calls and _looks_like_tool_intent(raw):
+        logger.info("no tool call but intent narrated — re-prompting (stream)")
+        follow_raw, follow_parent = "", new_parent
+        for ev, val in client.chat_stream(
+            _REPROMPT, chat_session_id=session_id, parent_message_id=new_parent,
+            thinking_enabled=False, search_enabled=False,
+            should_stop=lambda t: bool(parse_tool_calls(t, tools)),
+        ):
+            if ev == "delta":
+                follow_raw += val
+            elif val is not None:
+                follow_parent = val.message_id or new_parent
+        calls2 = parse_tool_calls(follow_raw, tools)
+        if calls2:
+            calls, new_parent = calls2, follow_parent
+            # The narration already streamed to the client; the tool call supersedes it.
+        else:
+            new_parent = follow_parent
+            if follow_raw and not strip_thinking(raw).strip():
+                # Nothing visible was shown yet — surface the retry's text instead.
+                extra = strip_thinking(follow_raw).strip()
+                if extra:
+                    yield ("text", extra)
+                    state["emitted"] = len(extra)
+                    raw = follow_raw
+
+    _tracker.commit(plan, session_id, new_parent)
+
+    if os.getenv("DEEPSEEK_DEBUG"):
+        _debug_dump(ctx["messages"], tools, plan, ctx["prompt"], raw, calls)
+
+    if calls:
+        yield ("calls", calls)
+        return
+
+    # The stream ended as plain text. Anything still held back was a false alarm (a partial
+    # tag that never became a tool call), so flush the remaining visible text now.
+    full_visible = strip_thinking(raw).strip()
+    if len(full_visible) > state["emitted"]:
+        yield ("text", full_visible[state["emitted"]:])
+    yield ("end", full_visible)
+
+
+def run_turn(messages, tools, conversation_id=None, model=""):
+    """
+    Execute one client request against DeepSeek and return
+    (assistant_text, tool_calls) where exactly one is meaningful:
+      - tool_calls non-empty  -> the client should execute them
+      - else assistant_text   -> final text for this turn
+    `conversation_id` (Claude Code's stable session id) keys the session mapping.
+    """
+    kind, payload = _prepare_turn(messages, tools, conversation_id, model)
+    if kind == "aux":
+        return payload, []
+
+    ctx = payload
+    client, tools, plan = ctx["client"], ctx["tools"], ctx["plan"]
+    session_id, parent_id = ctx["session_id"], ctx["parent_id"]
+    prompt = ctx["prompt"]
+    ref_file_ids, model_type, extra_headers = (
+        ctx["ref_file_ids"], ctx["model_type"], ctx["extra_headers"])
 
     resp = client.chat(
         prompt,
@@ -333,30 +515,35 @@ def _sse(chat_id, created, delta, finish_reason=None):
     return f"data: {json.dumps(chunk)}\n\n"
 
 
-def stream_text(chat_id, created, text):
+def stream_openai_turn(chat_id, created, events):
+    """Live OpenAI-format SSE from the proxy's turn events (mirrors the Anthropic path)."""
     yield _sse(chat_id, created, {"role": "assistant", "content": ""})
-    for i in range(0, len(text), 64):
-        yield _sse(chat_id, created, {"content": text[i:i + 64]})
-    yield _sse(chat_id, created, {}, finish_reason="stop")
-    yield "data: [DONE]\n\n"
+    calls = []
+    for kind, val in events:
+        if kind == "text":
+            if val:
+                yield _sse(chat_id, created, {"content": val})
+        elif kind == "calls":
+            calls = val or []
+            break
+        elif kind == "end":
+            break
 
-
-def stream_tool_calls(chat_id, created, calls):
-    openai_calls = [to_openai_tool_call(c, f"call_{uuid.uuid4().hex[:12]}") for c in calls]
-    # First delta announces the assistant role.
-    yield _sse(chat_id, created, {"role": "assistant", "content": None})
-    for idx, oc in enumerate(openai_calls):
-        # Announce the call (name), then stream its arguments.
-        yield _sse(chat_id, created, {"tool_calls": [{
-            "index": idx, "id": oc["id"], "type": "function",
-            "function": {"name": oc["function"]["name"], "arguments": ""},
-        }]})
-        args = oc["function"]["arguments"]
-        for i in range(0, len(args), 128):
+    if calls:
+        openai_calls = [to_openai_tool_call(c, f"call_{uuid.uuid4().hex[:12]}") for c in calls]
+        for idx, oc in enumerate(openai_calls):
             yield _sse(chat_id, created, {"tool_calls": [{
-                "index": idx, "function": {"arguments": args[i:i + 128]},
+                "index": idx, "id": oc["id"], "type": "function",
+                "function": {"name": oc["function"]["name"], "arguments": ""},
             }]})
-    yield _sse(chat_id, created, {}, finish_reason="tool_calls")
+            args = oc["function"]["arguments"]
+            for i in range(0, len(args), 128):
+                yield _sse(chat_id, created, {"tool_calls": [{
+                    "index": idx, "function": {"arguments": args[i:i + 128]},
+                }]})
+        yield _sse(chat_id, created, {}, finish_reason="tool_calls")
+    else:
+        yield _sse(chat_id, created, {}, finish_reason="stop")
     yield "data: [DONE]\n\n"
 
 
@@ -443,25 +630,28 @@ def chat_completions():
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created = int(time.time())
 
+    if stream:
+        def _events():
+            try:
+                for ev in run_turn_stream(messages, tools, model=req_model):
+                    yield ev
+            except Exception as e:
+                logger.exception("run_turn_stream failed")
+                yield ("text", f"[proxy error] {e}")
+                yield ("end", "")
+
+        return Response(stream_openai_turn(chat_id, created, _events()),
+                        content_type="text/event-stream", headers=SSE_HEADERS)
+
+    # Non-streaming from here (the streaming path returned above).
     try:
         text, calls = run_turn(messages, tools, model=req_model)
     except Exception as e:
         logger.exception("run_turn failed")
-        err = f"[proxy error] {e}"
-        if stream:
-            return Response(stream_text(chat_id, created, err),
-                            content_type="text/event-stream", headers=SSE_HEADERS)
-        return jsonify(_completion_body(chat_id, created, err, None)), 200
+        return jsonify(_completion_body(chat_id, created, f"[proxy error] {e}", None)), 200
 
     if calls:
-        if stream:
-            return Response(stream_tool_calls(chat_id, created, calls),
-                            content_type="text/event-stream", headers=SSE_HEADERS)
         return jsonify(_completion_body(chat_id, created, None, calls)), 200
-
-    if stream:
-        return Response(stream_text(chat_id, created, text),
-                        content_type="text/event-stream", headers=SSE_HEADERS)
     return jsonify(_completion_body(chat_id, created, text, None)), 200
 
 
@@ -499,16 +689,29 @@ def anthropic_messages():
 
     conversation_id = anthropic_api.conversation_id_from_metadata(data)
 
+    if stream:
+        # Real incremental streaming: text reaches Claude Code as DeepSeek writes it, and a
+        # tool call is emitted as soon as it is parsed. Errors raised mid-generation are
+        # converted to a text delta so the client always sees a well-formed SSE sequence
+        # (an exception escaping the generator would truncate the stream instead).
+        def _events():
+            try:
+                for ev in run_turn_stream(messages, tools,
+                                          conversation_id=conversation_id, model=model):
+                    yield ev
+            except Exception as e:
+                logger.exception("run_turn_stream failed (anthropic)")
+                yield ("text", f"[proxy error] {e}")
+                yield ("end", "")
+
+        return Response(anthropic_api.stream_anthropic_turn(model, _events()),
+                        content_type="text/event-stream", headers=SSE_HEADERS)
+
     try:
         text, calls = run_turn(messages, tools, conversation_id=conversation_id, model=model)
     except Exception as e:
         logger.exception("run_turn failed (anthropic)")
         text, calls = f"[proxy error] {e}", []
-
-    if stream:
-        gen = (anthropic_api.stream_anthropic_tool_calls(model, calls) if calls
-               else anthropic_api.stream_anthropic_text(model, text))
-        return Response(gen, content_type="text/event-stream", headers=SSE_HEADERS)
 
     return jsonify(anthropic_api.build_anthropic_message(model, text, calls)), 200
 

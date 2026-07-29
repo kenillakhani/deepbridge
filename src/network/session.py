@@ -258,6 +258,26 @@ class BrowserSession:
         return self._context
 
 
+def _json_error_code(chunk: bytes) -> Optional[int]:
+    """
+    Read DeepSeek's `code` out of a first chunk that is a JSON error body, else None.
+
+    A successful completion streams SSE (`data: {...}`) so json.loads fails immediately;
+    a rejected PoW / bad request returns a small JSON object. This is how the streaming
+    path keeps the retry semantics the buffered path had.
+    """
+    if not chunk:
+        return None
+    try:
+        obj = json.loads(chunk.decode("utf-8", "replace"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if isinstance(obj, dict):
+        code = obj.get("code")
+        return code if isinstance(code, int) else None
+    return None
+
+
 def _pow_expire_at_ms(pow_token: str) -> Optional[int]:
     """Read `expire_at` (epoch ms) out of a base64-encoded PoW solution, if present."""
     try:
@@ -443,28 +463,96 @@ class PersistentSession:
             return self._chat_request(method, url, **kwargs)
         return self.tls_session.request(method, url, **kwargs)
 
-    def _chat_request(self, method: str, url: str, **kwargs):
-        """Make a chat request with auth + fresh PoW (browser calls run on browser thread)."""
-        auth = self.browser_session.get_auth_token()
-        pow_resp = None
+    def stream_chat(self, url: str, **kwargs):
+        """
+        POST a chat completion and return (response, first_chunk, chunk_iterator) for
+        INCREMENTAL consumption.
 
-        # Fast path: grab a pre-solved token from the pool instantly (no lock, no 2-4s solve).
+        Streaming has to coexist with the PoW-rejection / auth-refresh retries, which need
+        to inspect the response body — and reading the body normally would defeat streaming.
+        The resolution: DeepSeek signals both failures in a small JSON body (content-type
+        application/json) delivered as the first chunk, whereas success is an SSE stream
+        (text/event-stream). So we peek exactly ONE chunk, decide from it, and hand the
+        peeked chunk back to the caller so nothing is lost.
+
+        Returns (response, first_chunk_bytes, iterator_over_remaining_chunks). On a failure
+        that could not be recovered, `first_chunk` holds the error body and the iterator is
+        empty — the caller surfaces it as an error.
+        """
+        attempt_headers, pow_resp, auth = self._prepare_chat_headers(kwargs)
+
+        def _open(headers):
+            k = dict(kwargs)
+            k.setdefault("timeout", 300)
+            # Ask for an UNCOMPRESSED body. DeepSeek honours gzip/br on the completion
+            # stream, and a compressed stream cannot be decoded incrementally — the
+            # decompressor only yields once it has a complete block, so ~7s of generated
+            # tokens all surface at once and the stream stops being a stream. Measured
+            # against the live endpoint: with gzip the deltas bunch into ~0.3s at the end;
+            # with identity they arrive spread across the whole generation.
+            h = dict(headers)
+            h["Accept-Encoding"] = "identity"
+            return self.tls_session.request("POST", url, headers=h, stream=True, **k)
+
+        resp = _open(attempt_headers)
+        first, it = self._peek(resp)
+
+        # --- Recover from an expired userToken (401/403) ---
+        if resp.status_code in (401, 403):
+            logger.warning("auth %d (stream) — refreshing token and retrying", resp.status_code)
+            resp.close()
+            new_auth = self._run(self.browser_session.refresh_auth_token)
+            if new_auth:
+                auth = new_auth
+                self._sync_cookies()
+                attempt_headers = self._get_headers(auth_token=auth, pow_response=pow_resp)
+                attempt_headers.update(self._extra_headers(kwargs))
+                resp = _open(attempt_headers)
+                first, it = self._peek(resp)
+
+        # --- Recover from a rejected PoW (small JSON body, not SSE) ---
+        err = _json_error_code(first)
+        if err in (40301, 40003):
+            logger.warning("PoW rejected (stream, code %s); re-solving fresh", err)
+            resp.close()
+            fresh_pow = self._resolve_fresh_pow(kwargs)
+            if fresh_pow:
+                self._sync_cookies()
+                attempt_headers = self._get_headers(auth_token=auth, pow_response=fresh_pow)
+                attempt_headers.update(self._extra_headers(kwargs))
+                resp = _open(attempt_headers)
+                first, it = self._peek(resp)
+
+        return resp, first, it
+
+    @staticmethod
+    def _peek(resp):
+        """Pull the first chunk off a streamed response; return (first_chunk, iterator)."""
+        it = resp.iter_content()
+        try:
+            first = next(it)
+        except StopIteration:
+            first = b""
+        return first, it
+
+    @staticmethod
+    def _extra_headers(kwargs) -> Dict:
+        """Caller-supplied headers (e.g. vision HIF) preserved across a retry."""
+        return dict(kwargs.get("headers") or {})
+
+    def _prepare_chat_headers(self, kwargs):
+        """Acquire auth + a PoW token and build the request headers for a chat call."""
+        auth = self.browser_session.get_auth_token()
         pow_resp = self._pow_pool.take()
         if pow_resp:
             logger.info("PoW from pre-solved pool")
-
-        # Serialize the browser-PoW phase: the CDP-intercept fallback navigates the shared
-        # page, so two concurrent requests' browser work must not interleave.
-        if not pow_resp:
+        else:
             with self._chat_lock:
-                # Try Worker-based PoW first (fast, no UI interaction)
                 try:
                     pow_resp = self._run(self.browser_session.solve_pow)
                     logger.info("PoW solved via Worker (pool empty)")
                 except Exception as e:
                     logger.warning("Worker PoW failed (%s), falling back to CDP intercept", e)
-
-            # Fallback: CDP intercept (slower, types in browser) — retry up to 2 times
             if not pow_resp:
                 for attempt in range(2):
                     try:
@@ -479,9 +567,35 @@ class PersistentSession:
                         logger.warning("CDP intercept attempt %d failed: %s", attempt + 1, e)
                         if attempt == 1:
                             raise
-
         headers = self._get_headers(auth_token=auth, pow_response=pow_resp)
         headers.update(kwargs.pop("headers", {}))
+        return headers, pow_resp, auth
+
+    def _resolve_fresh_pow(self, kwargs) -> Optional[str]:
+        """Re-solve a PoW after rejection: fast Worker solve, else CDP intercept."""
+        with self._chat_lock:
+            try:
+                tok = self._run(self.browser_session.solve_pow)
+                logger.info("PoW re-solved via Worker after rejection")
+                return tok
+            except Exception as e:
+                logger.warning("Worker re-solve failed (%s); trying CDP intercept", e)
+                try:
+                    captured = self._run(self.browser_session.intercept_pow)
+                    if "json" in kwargs and captured.get("session_id"):
+                        kwargs["json"]["chat_session_id"] = captured["session_id"]
+                    return captured.get("pow")
+                except Exception as e2:
+                    logger.error("PoW recovery failed entirely: %s", e2)
+        return None
+
+    def _chat_request(self, method: str, url: str, **kwargs):
+        """
+        Make a buffered chat request with auth + fresh PoW (browser calls run on the browser
+        thread). Shares the PoW acquisition and recovery helpers with `stream_chat`.
+        """
+        extra = self._extra_headers(kwargs)
+        headers, pow_resp, auth = self._prepare_chat_headers(kwargs)
 
         # Large prompts (Claude Code sends 100KB+ system prompts) take DeepSeek well over
         # the curl_cffi default 30s. Give the chat request generous headroom.
@@ -497,6 +611,7 @@ class PersistentSession:
                 auth = new_auth
                 self._sync_cookies()
                 headers = self._get_headers(auth_token=auth, pow_response=pow_resp)
+                headers.update(extra)
                 response = self.tls_session.request(method, url, headers=headers, **kwargs)
 
         # Retry on INVALID_POW_RESPONSE. A pooled token can occasionally be stale/rejected;
@@ -508,24 +623,11 @@ class PersistentSession:
             resp_data = None
         if isinstance(resp_data, dict) and resp_data.get("code") in (40301, 40003):
             logger.warning("PoW rejected (%s); re-solving fresh", resp_data.get("msg"))
-            fresh_pow = None
-            with self._chat_lock:
-                try:
-                    fresh_pow = self._run(self.browser_session.solve_pow)
-                    logger.info("PoW re-solved via Worker after rejection")
-                except Exception as e:
-                    logger.warning("Worker re-solve failed (%s); trying CDP intercept", e)
-                    try:
-                        captured = self._run(self.browser_session.intercept_pow)
-                        auth = captured.get("auth", auth)
-                        fresh_pow = captured.get("pow")
-                        if "json" in kwargs and captured.get("session_id"):
-                            kwargs["json"]["chat_session_id"] = captured["session_id"]
-                    except Exception as e2:
-                        logger.error("PoW recovery failed entirely: %s", e2)
+            fresh_pow = self._resolve_fresh_pow(kwargs)
             if fresh_pow:
                 self._sync_cookies()
                 headers = self._get_headers(auth_token=auth, pow_response=fresh_pow)
+                headers.update(extra)
                 response = self.tls_session.request(method, url, headers=headers, **kwargs)
 
         return response

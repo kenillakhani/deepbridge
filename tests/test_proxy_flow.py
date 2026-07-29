@@ -39,10 +39,10 @@ class MockClient:
 
 TOOLS = [
     {"type": "function", "function": {
-        "name": "read", "description": "Read a file.",
+        "name": "Read", "description": "Read a file.",
         "parameters": {"type": "object",
-                       "properties": {"filePath": {"type": "string"}},
-                       "required": ["filePath"]}}},
+                       "properties": {"file_path": {"type": "string"}},
+                       "required": ["file_path"]}}},
 ]
 
 
@@ -66,14 +66,14 @@ def test_plain_text_turn():
 
 
 def test_tool_call_emitted_as_openai():
-    mock = _install_mock(["<thinking>need to read</thinking><read><filePath>a.py</filePath></read>"])
+    mock = _install_mock(["<thinking>need to read</thinking><Read><file_path>a.py</file_path></Read>"])
     text, calls = proxy.run_turn([{"role": "user", "content": "read a.py"}], TOOLS)
     assert text == ""
     assert len(calls) == 1
-    assert calls[0].name == "read"
-    assert calls[0].arguments == {"filePath": "a.py"}
+    assert calls[0].name == "Read"
+    assert calls[0].arguments == {"file_path": "a.py"}
     # The DeepSeek prompt must have included the tool-teaching system prompt on new session.
-    assert "## read" in mock.prompts[0]["prompt"]
+    assert "## Read" in mock.prompts[0]["prompt"]
 
 
 def test_agentic_loop_continuation_sends_only_result():
@@ -85,7 +85,7 @@ def test_agentic_loop_continuation_sends_only_result():
     and must reuse the same session with chained parent.
     """
     mock = _install_mock([
-        "<read><filePath>a.py</filePath></read>",       # turn 1: tool call
+        "<Read><file_path>a.py</file_path></Read>",       # turn 1: tool call
         "The file prints hello.",                          # turn 2: final answer
     ])
 
@@ -99,7 +99,7 @@ def test_agentic_loop_continuation_sends_only_result():
         {"role": "user", "content": "what does a.py do?"},
         {"role": "assistant", "content": None, "tool_calls": [
             {"id": "c1", "type": "function",
-             "function": {"name": "read", "arguments": json.dumps({"filePath": "a.py"})}}]},
+             "function": {"name": "Read", "arguments": json.dumps({"file_path": "a.py"})}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "print('hello')"},
     ]
     text2, calls2 = proxy.run_turn(msgs2, TOOLS)
@@ -116,9 +116,9 @@ def test_agentic_loop_continuation_sends_only_result():
     # KV-cache win: the 2nd prompt must NOT resend the original question or system prompt.
     p2 = mock.prompts[1]["prompt"]
     assert "what does a.py do?" not in p2
-    assert "## read" not in p2
+    assert "## Read" not in p2
     assert "print('hello')" in p2
-    assert p2.startswith("[read"), f"tool result should be labeled: {p2[:40]!r}"
+    assert p2.startswith("[Read"), f"tool result should be labeled: {p2[:40]!r}"
 
 
 def test_fresh_session_with_tool_result_replays_call_and_answers():
@@ -132,14 +132,14 @@ def test_fresh_session_with_tool_result_replays_call_and_answers():
         {"role": "user", "content": "what is in /etc/hostname?"},
         {"role": "assistant", "content": None, "tool_calls": [
             {"id": "c1", "type": "function",
-             "function": {"name": "read", "arguments": json.dumps({"filePath": "/etc/hostname"})}}]},
+             "function": {"name": "Read", "arguments": json.dumps({"file_path": "/etc/hostname"})}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "my-host.local"},
     ]
     text, calls = proxy.run_turn(msgs, TOOLS)
     # The prompt DeepSeek received must contain the replayed XML call before the result.
     prompt = mock.prompts[0]["prompt"]
-    assert "<read><filePath>/etc/hostname</filePath></read>" in prompt
-    assert prompt.index("<read>") < prompt.index("[read for")
+    assert "<Read><file_path>/etc/hostname</file_path></Read>" in prompt
+    assert prompt.index("<Read>") < prompt.index("[Read for")
     # And the mock's plain-text answer should pass through (not a re-issued tool call).
     assert calls == []
     assert text == "The file contains: my-host.local"
@@ -160,13 +160,13 @@ def test_reprompt_recovers_tool_call_after_narration():
     """Turn 1 narrates ('I'll check...'); the re-prompt must recover a real tool call."""
     mock = _install_mock([
         "I'll count the files. Let me check the current state of the repo.",  # narration
-        "<bash><command>find . -type f | wc -l</command></bash>",             # re-prompt -> call
+        "<Bash><command>find . -type f | wc -l</command></Bash>",             # re-prompt -> call
     ])
     text, calls = proxy.run_turn([{"role": "user", "content": "how many files in this repo?"}], TOOLS + [
-        {"type": "function", "function": {"name": "bash", "description": "run",
+        {"type": "function", "function": {"name": "Bash", "description": "run",
          "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}
     ])
-    assert calls and calls[0].name == "bash", f"re-prompt should recover a tool call; got text={text!r}"
+    assert calls and calls[0].name == "Bash", f"re-prompt should recover a tool call; got text={text!r}"
     assert "wc -l" in calls[0].arguments["command"]
     # both DeepSeek calls happened on the SAME session
     assert mock.prompts[1]["session"] == mock.prompts[0]["session"]
@@ -198,3 +198,67 @@ if __name__ == "__main__":
             print(f"  FAIL  {t.__name__}"); traceback.print_exc()
     print(f"\n{passed}/{len(tests)} passed")
     sys.exit(0 if passed == len(tests) else 1)
+
+
+def test_tool_result_turn_uses_result_oriented_footer():
+    """Regression (live-verified): given only the tool-CALLING reminder after a tool result,
+    DeepSeek re-issued the same call instead of answering. A result turn must be told the
+    result is already available."""
+    from src.proxy.render import render_turns
+    turns = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "t1", "type": "function",
+             "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "README.md\nsrc"},
+    ]
+    prompt = render_turns(turns, is_new_session=False, system_prompt="")
+    assert "already yours" in prompt
+    assert "do not run that tool again" in prompt
+    # And a plain user turn keeps the call-format reminder.
+    user_prompt = render_turns([{"role": "user", "content": "list files"}],
+                               is_new_session=False, system_prompt="")
+    assert "To use a tool" in user_prompt
+    assert "already yours" not in user_prompt
+
+
+def test_footer_allows_one_sentence_before_tool_call():
+    """The buffered-era footer banned ANY text before a call, which suppressed explanations
+    the user asked for. Streaming forwards that prose live, so it is now permitted."""
+    from src.proxy.render import render_turns
+    prompt = render_turns([{"role": "user", "content": "explain then check"}],
+                          is_new_session=False, system_prompt="")
+    assert "ONE short sentence" in prompt
+    assert "Do NOT announce or narrate" not in prompt
+
+
+def test_empty_stream_reply_is_retried_once():
+    """Live-observed: DeepSeek can close a stream having produced nothing (transient
+    throttling). Returning silence stalls the agent, so the turn retries once."""
+    import scripts.proxy_server as p
+    from src.api.models import ChatResponse, Choice, ChatMessage
+
+    class EmptyThenReal:
+        def __init__(self):
+            self.calls = 0
+        def create_session(self):
+            return "S1"
+        def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
+                        should_stop=None, **kw):
+            self.calls += 1
+            reply = "" if self.calls == 1 else "Recovered answer."
+            if reply:
+                yield ("delta", reply)
+            yield ("done", ChatResponse(
+                id="M1", message_id=self.calls,
+                choices=[Choice(message=ChatMessage(role="assistant", content=reply))]))
+
+    from src.proxy.conversation import ConversationTracker
+    p._tracker = ConversationTracker()
+    mock = EmptyThenReal()
+    p.get_client = lambda: mock
+    p._client = mock
+
+    events = list(p.run_turn_stream([{"role": "user", "content": "hi"}], None))
+    texts = "".join(v for k, v in events if k == "text")
+    assert mock.calls == 2, "expected exactly one retry"
+    assert texts == "Recovered answer."

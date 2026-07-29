@@ -15,14 +15,33 @@ Message = Dict[str, Any]
 
 # Repeated as the final line of every prompt so the tool format is the freshest thing the
 # model sees, even after a huge CLAUDE.md / system-reminder in the user turn.
+#
+# NB: this deliberately PERMITS a short sentence before a tool call. The proxy streams that
+# prose to the client live and hides the XML, so narration is useful context rather than a
+# wasted turn. (The old footer banned any text before the tags — a workaround for the
+# buffered era, when nothing reached the user until the whole reply landed. It had the side
+# effect of suppressing explanations the user explicitly asked for.) What must still be
+# avoided is narrating INSTEAD of acting, and inventing a tool's result.
 _PROTOCOL_FOOTER = (
-    "[REMINDER] If this task needs a tool, emit the XML tool call IMMEDIATELY as your "
-    "entire reply — e.g. <read><filePath>path</filePath></read> or "
-    "<bash><command>ls</command></bash>. One tool per message, nothing before or after "
-    "the tags. Do NOT announce or narrate the action first: never reply with 'I'll…', "
-    "'Let me…', 'Sure, I'll check…' — that wastes the turn because the environment only "
-    "acts on the tool call, not on your description of it. Do NOT use JSON/function-call "
-    "syntax like Read({...}). Only answer in plain text when NO tool is needed."
+    "[REMINDER] To use a tool, emit the XML call exactly as specified — e.g. "
+    "<Read><file_path>/abs/path</file_path></Read> or <Bash><command>ls</command></Bash>. "
+    "Tool names are case-sensitive. You may write at most ONE short sentence before the "
+    "call to say what you are doing; put nothing after the closing tag. Never describe an "
+    "action without also emitting its tool call — the environment acts only on the call. "
+    "Never write a tool's result yourself; stop after the call and wait for it. Do NOT use "
+    "JSON/function-call syntax like Read({...}). Answer in plain text only when NO tool is "
+    "needed."
+)
+
+# Used INSTEAD of the footer above when the turn ends with a tool result. Verified against
+# the live endpoint: given only the tool-calling reminder, DeepSeek would frequently re-issue
+# the SAME call it had just received the result for, because nothing in the prompt framed the
+# result as something to consume. Leading with "you already have the result" fixes that.
+_RESULT_FOOTER = (
+    "[REMINDER] The tool result above is REAL and is already yours — do not run that tool "
+    "again for the same information. Use the result to answer. If the task is now complete, "
+    "reply in plain text with the answer and NO tool call. Only call another tool if you "
+    "still need genuinely different information, and never repeat a call you already made."
 )
 
 
@@ -117,12 +136,18 @@ def render_turns(new_turns: List[Message], is_new_session: bool, system_prompt: 
 
     body = "\n\n".join(p for p in parts if p)
 
+    # Pick the footer by what this turn actually delivers. A turn whose LAST content is a
+    # tool result needs to be told to consume it; anything else needs the call-format rules.
+    last_role = next((m.get("role") for m in reversed(new_turns)
+                      if m.get("role") in ("user", "tool", "assistant")), None)
+    footer = _RESULT_FOOTER if last_role == "tool" else _PROTOCOL_FOOTER
+
     if is_new_session and system_prompt:
         head = f"{system_prompt}\n\n---\n\n{body}" if body else system_prompt
         # The user turn can carry a huge CLAUDE.md / system-reminder that buries the tool
         # protocol stated above it. Repeat a compact, authoritative reminder as the LAST
         # thing the model reads, so recency reinforces the format rather than fighting it.
-        return f"{head}\n\n{_PROTOCOL_FOOTER}"
+        return f"{head}\n\n{footer}"
     # Continuation turns: DeepSeek already has the protocol in session context, but a
     # one-line reminder keeps it on-format across long tool loops.
-    return f"{body}\n\n{_PROTOCOL_FOOTER}" if body else body
+    return f"{body}\n\n{footer}" if body else body

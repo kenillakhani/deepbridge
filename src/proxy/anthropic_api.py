@@ -246,6 +246,92 @@ def _sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def _message_start(msg_id: str, model: str) -> str:
+    return _sse("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": msg_id, "type": "message", "role": "assistant", "model": model,
+            "content": [], "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    })
+
+
+def stream_anthropic_turn(model: str, events):
+    """
+    Emit a live Anthropic SSE stream from the proxy's turn events.
+
+    `events` yields ("text", delta) | ("calls", calls) | ("end", full_text) — see
+    proxy_server.run_turn_stream. Text deltas are forwarded to Claude Code the moment
+    DeepSeek produces them (this is the actual fix for "no flow-wise receiving"); if the
+    turn resolves into tool calls instead, the text block is closed and tool_use blocks are
+    emitted in its place.
+
+    Anthropic's protocol requires content blocks be opened before deltas and closed before
+    message_delta, and that stop_reason match the block kind — so the text block is opened
+    LAZILY on the first delta, and never opened at all for a pure tool-call turn.
+    """
+    msg_id = f"msg_{uuid.uuid4().hex[:20]}"
+    yield _message_start(msg_id, model)
+    # A ping keeps the connection warm while DeepSeek solves PoW / starts generating.
+    yield _sse("ping", {"type": "ping"})
+
+    text_open = False
+    stop_reason = "end_turn"
+    tool_calls = []
+
+    for kind, val in events:
+        if kind == "text":
+            if not val:
+                continue
+            if not text_open:
+                yield _sse("content_block_start", {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                })
+                text_open = True
+            yield _sse("content_block_delta", {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": val},
+            })
+        elif kind == "calls":
+            tool_calls = val or []
+            break
+        elif kind == "end":
+            break
+
+    if text_open:
+        yield _sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+
+    if tool_calls:
+        # Tool blocks follow any text the model streamed first, so indices continue past it.
+        base = 1 if text_open else 0
+        for offset, tc in enumerate(tool_calls):
+            idx = base + offset
+            tool_id = f"toolu_{uuid.uuid4().hex[:20]}"
+            yield _sse("content_block_start", {
+                "type": "content_block_start", "index": idx,
+                "content_block": {"type": "tool_use", "id": tool_id,
+                                  "name": tc.name, "input": {}},
+            })
+            args_json = json.dumps(tc.arguments, ensure_ascii=False)
+            for i in range(0, len(args_json), 128):
+                yield _sse("content_block_delta", {
+                    "type": "content_block_delta", "index": idx,
+                    "delta": {"type": "input_json_delta",
+                              "partial_json": args_json[i:i + 128]},
+                })
+            yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+        stop_reason = "tool_use"
+
+    yield _sse("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "usage": {"output_tokens": 0},
+    })
+    yield _sse("message_stop", {"type": "message_stop"})
+
+
 def stream_anthropic_text(model: str, text: str):
     """Emit the Anthropic SSE event sequence for a plain text response."""
     msg_id = f"msg_{uuid.uuid4().hex[:20]}"

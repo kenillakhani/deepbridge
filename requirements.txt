@@ -1,9 +1,14 @@
-playwright==1.43.0
-playwright-stealth==1.0.6
-curl-cffi==0.5.10
-pydantic==2.5.3
-python-dotenv==1.0.0
-requests==2.31.0
-flask==3.0.3
-pytest==7.4.3
-waitress==3.0.0
+# Pinned to the versions this proxy is actually developed and tested against.
+#
+# curl_cffi >= 0.7 is REQUIRED: real incremental streaming uses `stream=True` +
+# `Response.iter_content()`, which the old 0.5.x API did not provide. Downgrading breaks
+# streaming (the proxy would fall back to buffering the whole reply before responding).
+curl-cffi>=0.7,<1.0
+playwright>=1.43,<2.0
+playwright-stealth>=1.0.6,<2.0
+pydantic>=2.5,<3.0
+python-dotenv>=1.0,<2.0
+requests>=2.31,<3.0
+flask>=3.0,<4.0
+waitress>=3.0,<4.0
+pytest>=7.4
