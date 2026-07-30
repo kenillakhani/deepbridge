@@ -33,10 +33,17 @@ force=0
 
 # Console scripts whose shebang points at a python OTHER than this venv's. That is exactly
 # the "bad interpreter" failure, and it is what a moved or renamed venv looks like.
+#
+# Compares RESOLVED paths. On macOS /tmp is a symlink to /private/tmp, so a venv created under
+# /tmp records `#!/private/tmp/.../python` while $VENV is still the /tmp spelling. Comparing
+# the raw strings reported a perfectly healthy venv as broken — which failed CI on macOS while
+# the install itself was fine.
 stale_shebangs() {
+  local real_venv
+  real_venv="$(cd "$VENV" 2>/dev/null && pwd -P || echo "$VENV")"
   grep -rI "^#!" "$VENV/bin" 2>/dev/null \
     | grep "bin/python" \
-    | grep -v ":#!$VENV/" || true
+    | grep -v -e ":#!$VENV/" -e ":#!$real_venv/" || true
 }
 
 # A venv is stale if its interpreter is gone or its scripts point elsewhere.
