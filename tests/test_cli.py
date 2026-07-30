@@ -312,3 +312,130 @@ if __name__ == "__main__":
             print(f"  FAIL  {t.__name__}")
             traceback.print_exc()
     print(f"\n{passed}/{len(tests)} passed")
+
+
+# ---------------------------------------------------------------------------
+# settings backups — must not accumulate, must not litter ~/.claude
+# ---------------------------------------------------------------------------
+
+def _switch_env(tmp):
+    """Point switch_provider at a throwaway settings file + backup dir."""
+    claude_dir = os.path.join(tmp, "claude")
+    os.makedirs(claude_dir, exist_ok=True)
+    settings = os.path.join(claude_dir, "settings.json")
+    with open(settings, "w") as f:
+        json.dump({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:48219"}}, f)
+    os.environ["CLAUDE_SETTINGS_PATH"] = settings
+    os.environ["DEEPBRIDGE_BACKUP_DIR"] = os.path.join(tmp, "backups")
+    return settings
+
+
+def _reload_switch():
+    """Re-import switch_provider so it picks up the patched env vars."""
+    import importlib
+    import scripts.switch_provider as sp
+    return importlib.reload(sp)
+
+
+def test_backups_are_capped_and_do_not_grow_without_limit():
+    """
+    Regression: every switch wrote a new `settings.json.bak.<epoch>` and nothing ever removed
+    them, so ~/.claude filled up one file at a time.
+    """
+    tmp = tempfile.mkdtemp()
+    saved = (os.environ.get("CLAUDE_SETTINGS_PATH"),
+             os.environ.get("DEEPBRIDGE_BACKUP_DIR"),
+             os.environ.get("DEEPBRIDGE_KEEP_BACKUPS"))
+    try:
+        os.environ["DEEPBRIDGE_KEEP_BACKUPS"] = "3"
+        settings = _switch_env(tmp)
+        sp = _reload_switch()
+
+        for i in range(9):
+            state = sp._load()
+            state.setdefault("env", {})["ANTHROPIC_BASE_URL"] = f"http://x/{i}"
+            # Distinct backup names come from a second-resolution stamp; force uniqueness.
+            sp.time.strftime = lambda fmt, _i=i: f"stamp{_i:02d}"
+            sp._atomic_write(state)
+
+        backups = os.listdir(os.path.join(tmp, "backups"))
+        assert len(backups) == 3, f"expected 3 retained backups, got {len(backups)}"
+        # The newest are kept.
+        assert "settings.json.stamp08" in backups
+    finally:
+        for key, val in zip(("CLAUDE_SETTINGS_PATH", "DEEPBRIDGE_BACKUP_DIR",
+                             "DEEPBRIDGE_KEEP_BACKUPS"), saved):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        _reload_switch()
+
+
+def test_backups_live_outside_the_claude_directory():
+    """DeepBridge must not drop files into a config directory it does not own."""
+    tmp = tempfile.mkdtemp()
+    saved = (os.environ.get("CLAUDE_SETTINGS_PATH"),
+             os.environ.get("DEEPBRIDGE_BACKUP_DIR"))
+    try:
+        settings = _switch_env(tmp)
+        sp = _reload_switch()
+        sp._atomic_write(sp._load())
+
+        claude_files = os.listdir(os.path.dirname(settings))
+        assert claude_files == ["settings.json"], f"litter in ~/.claude: {claude_files}"
+        assert os.listdir(os.path.join(tmp, "backups")), "no backup was written"
+    finally:
+        for key, val in zip(("CLAUDE_SETTINGS_PATH", "DEEPBRIDGE_BACKUP_DIR"), saved):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        _reload_switch()
+
+
+def test_backup_is_owner_readable_only():
+    """settings.json can hold API keys, so copies of it must not be world-readable."""
+    tmp = tempfile.mkdtemp()
+    saved = (os.environ.get("CLAUDE_SETTINGS_PATH"),
+             os.environ.get("DEEPBRIDGE_BACKUP_DIR"))
+    try:
+        settings = _switch_env(tmp)
+        os.chmod(settings, 0o644)          # the permissive mode a backup used to inherit
+        sp = _reload_switch()
+        sp._atomic_write(sp._load())
+
+        bdir = os.path.join(tmp, "backups")
+        for name in os.listdir(bdir):
+            mode = stat.S_IMODE(os.stat(os.path.join(bdir, name)).st_mode)
+            assert mode == 0o600, f"{name} is {oct(mode)}, expected 0600"
+    finally:
+        for key, val in zip(("CLAUDE_SETTINGS_PATH", "DEEPBRIDGE_BACKUP_DIR"), saved):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        _reload_switch()
+
+
+def test_legacy_bak_files_are_cleaned_up():
+    """An existing install must self-clean the files earlier versions left behind."""
+    tmp = tempfile.mkdtemp()
+    saved = (os.environ.get("CLAUDE_SETTINGS_PATH"),
+             os.environ.get("DEEPBRIDGE_BACKUP_DIR"))
+    try:
+        settings = _switch_env(tmp)
+        for i in range(4):
+            with open(f"{settings}.bak.17853914{i}", "w") as f:
+                f.write("{}")
+        sp = _reload_switch()
+        removed = sp._cleanup_legacy_backups()
+        assert removed == 4
+        assert os.listdir(os.path.dirname(settings)) == ["settings.json"]
+    finally:
+        for key, val in zip(("CLAUDE_SETTINGS_PATH", "DEEPBRIDGE_BACKUP_DIR"), saved):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        _reload_switch()

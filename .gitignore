@@ -32,3 +32,4 @@ chat.md
 data/debug/
 *.mjs
 dist/
+backups/
