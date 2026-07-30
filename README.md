@@ -26,7 +26,7 @@ and session resume.
 ## Install
 
 ```bash
-curl -fsSL https://github.com/kenillakhani/deepbridge/releases/latest/download/install.sh | bash
+curl -fsSL https://deepbridge-releases.s3.ap-south-1.amazonaws.com/install.sh | bash
 
 deepbridge setup      # your DeepSeek web login (once)
 deepbridge start      # run the proxy and point Claude Code at it

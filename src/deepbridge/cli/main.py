@@ -623,7 +623,7 @@ def cmd_doctor(args) -> int:
 REPO = os.getenv("DEEPBRIDGE_REPO", "kenillakhani/deepbridge")
 INSTALL_URL = os.getenv(
     "DEEPBRIDGE_INSTALL_URL",
-    f"https://github.com/{REPO}/releases/latest/download/install.sh")
+    "https://deepbridge-releases.s3.ap-south-1.amazonaws.com/install.sh")
 
 
 def cmd_update(args) -> int:

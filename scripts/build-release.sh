@@ -94,5 +94,5 @@ echo "  Release it:"
 echo "    git tag v$VERSION && git push origin v$VERSION"
 echo
 echo "  CI then publishes the Release and users install with:"
-echo "    curl -fsSL https://github.com/kenillakhani/deepbridge/releases/latest/download/install.sh | bash"
+echo "    curl -fsSL https://deepbridge-releases.s3.ap-south-1.amazonaws.com/install.sh | bash"
 echo

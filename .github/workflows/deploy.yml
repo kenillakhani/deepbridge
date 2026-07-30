@@ -28,6 +28,12 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      # Promoted to job env because the `secrets` context is NOT available in a step-level
+      # `if:` expression — referencing it there evaluates to empty and silently skips the
+      # step forever. Checking `env.HAVE_AWS` works, and keeps the release succeeding on a
+      # fork or before the secrets are configured.
+      HAVE_AWS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && 'yes' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -92,9 +98,63 @@ jobs:
             dist/deepbridge-${{ steps.version.outputs.version }}.tar.gz.sha256
             install.sh
 
-      - name: Installation command
+      # The GitHub Release is the reproducible record of what shipped; S3 is the download host
+      # users actually curl. Mirroring keeps the published install command stable without
+      # making the build depend on AWS — if these secrets are absent the release still
+      # succeeds, it just isn't mirrored.
+      - name: Mirror the assets to S3
+        id: mirror
+        if: ${{ env.HAVE_AWS == 'yes' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          BUCKET: ${{ vars.S3_BUCKET || 'deepbridge-releases' }}
+          V: ${{ steps.version.outputs.version }}
         run: |
-          echo "### Released v${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | bash" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          set -e
+          # No --acl: buckets created since April 2023 default to BucketOwnerEnforced, where
+          # ACLs are disabled and passing one fails the upload. Public read comes from the
+          # bucket policy instead.
+          aws s3 cp "dist/deepbridge-$V.tar.gz"        "s3://$BUCKET/" --no-progress
+          aws s3 cp "dist/deepbridge-$V.tar.gz.sha256" "s3://$BUCKET/" --no-progress
+          # install.sh and VERSION are re-fetched on every install, so they must never serve a
+          # stale cached copy after an update. The tarballs are immutable per version.
+          aws s3 cp install.sh "s3://$BUCKET/install.sh" --no-progress \
+            --content-type text/x-shellscript --cache-control "no-cache, max-age=0"
+          printf '%s' "$V" > /tmp/VERSION
+          aws s3 cp /tmp/VERSION "s3://$BUCKET/VERSION" --no-progress \
+            --content-type text/plain --cache-control "no-cache, max-age=0"
+          echo "mirrored to s3://$BUCKET"
+
+      - name: Verify the published install URL
+        if: ${{ steps.mirror.outcome == 'success' }}
+        env:
+          BUCKET: ${{ vars.S3_BUCKET || 'deepbridge-releases' }}
+          REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          BASE="https://$BUCKET.s3.$REGION.amazonaws.com"
+          # Fetch as an anonymous user would, so a broken bucket policy fails the release
+          # rather than being discovered by the first person to try installing.
+          for asset in VERSION install.sh "deepbridge-$V.tar.gz"; do
+            code="$(curl -fsS -o /dev/null -w '%{http_code}' "$BASE/$asset")" \
+              || { echo "::error::$BASE/$asset is not publicly readable"; exit 1; }
+            echo "GET /$asset -> $code"
+          done
+          got="$(curl -fsSL "$BASE/VERSION")"
+          [ "$got" = "$V" ] || { echo "::error::VERSION serves '$got', expected '$V'"; exit 1; }
+
+      - name: Installation command
+        env:
+          BUCKET: ${{ vars.S3_BUCKET || 'deepbridge-releases' }}
+          REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+        run: |
+          {
+            echo "### Released v${{ steps.version.outputs.version }}"
+            echo
+            echo '```bash'
+            echo "curl -fsSL https://$BUCKET.s3.$REGION.amazonaws.com/install.sh | bash"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

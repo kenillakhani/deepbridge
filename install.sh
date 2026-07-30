@@ -2,7 +2,7 @@
 #
 # DeepBridge installer.
 #
-#   curl -fsSL https://github.com/kenillakhani/deepbridge/releases/latest/download/install.sh | bash
+#   curl -fsSL https://deepbridge-releases.s3.ap-south-1.amazonaws.com/install.sh | bash
 #
 # Downloads the release tarball, builds a self-contained venv, fetches Chromium, and links
 # `deepbridge` onto your PATH. Re-running it upgrades in place: the install directory is
@@ -17,10 +17,16 @@
 #   PYTHON                interpreter to build the venv with (default: python3)
 set -euo pipefail
 
+# Where the published assets live. This is the one place the download host is defined — the
+# regional S3 endpoint on purpose, since a bucket outside us-east-1 answers the bare
+# <bucket>.s3.amazonaws.com host with a 301 until DNS propagates.
+#
+# CI builds and publishes a GitHub Release (so any contributor can verify a release came from
+# the tagged commit), then mirrors the same assets here. Changing this one line is all it takes
+# to move the download host later.
+BASE_URL="${DEEPBRIDGE_BASE_URL:-https://deepbridge-releases.s3.ap-south-1.amazonaws.com}"
+# Only used as a fallback to discover the latest version number.
 REPO="${DEEPBRIDGE_REPO:-kenillakhani/deepbridge}"
-# `releases/latest/download/<asset>` always resolves to the newest release, so the published
-# install command never has to change when a version ships.
-BASE_URL="${DEEPBRIDGE_BASE_URL:-https://github.com/$REPO/releases/latest/download}"
 HOME_DIR="${DEEPBRIDGE_HOME:-$HOME/.deepbridge}"
 BIN_DIR="${DEEPBRIDGE_BIN:-$HOME/.local/bin}"
 PY="${PYTHON:-python3}"

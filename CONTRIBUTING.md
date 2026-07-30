@@ -86,7 +86,36 @@ git tag v1.0.1 && git push origin v1.0.1
 ```
 
 `.github/workflows/deploy.yml` runs the tests, builds the tarball, verifies it ships no
-secrets, and publishes a GitHub Release. Nothing is built or uploaded by hand.
+secrets, publishes a GitHub Release, then mirrors the assets to the download host and checks
+the published URL as an anonymous user. Nothing is built or uploaded by hand, so a release
+cannot come from an untested commit or a dirty working tree.
+
+The mirror step needs two repository secrets (**Settings → Secrets and variables → Actions**):
+
+| Secret | |
+|---|---|
+| `AWS_ACCESS_KEY_ID` | An IAM user limited to `s3:PutObject` on the release bucket |
+| `AWS_SECRET_ACCESS_KEY` | |
+
+Optional repository *variables*: `S3_BUCKET`, `AWS_REGION` (defaults are baked in).
+
+Without them the release still succeeds — it just isn't mirrored, so a fork can build a
+release without any credentials. These secrets are safe in a public repo because
+`pull_request` runs from forks **cannot read secrets**, and `deploy.yml` only triggers on a tag
+push, which requires write access to this repository.
+
+Grant the IAM user the minimum it needs, not `AmazonS3FullAccess`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:PutObject"],
+    "Resource": "arn:aws:s3:::deepbridge-releases/*"
+  }]
+}
+```
 
 ## Scope
 
