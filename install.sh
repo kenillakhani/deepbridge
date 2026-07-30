@@ -94,8 +94,11 @@ if [[ -z "$VERSION" ]]; then
   VERSION="$(curl -fsSL "$BASE_URL/VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
 fi
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
-    | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -1)"
+  # Bounded: without a timeout this call can hang for over a minute on a network that
+  # blackholes the connection, and the user sees no output at all while it does.
+  VERSION="$(curl -fsSL --max-time 15 \
+    "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
+    | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -1 || true)"
 fi
 [[ -n "$VERSION" ]] || die "could not determine the latest version (set DEEPBRIDGE_VERSION=x.y.z)"
 say "version    $VERSION"
