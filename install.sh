@@ -17,7 +17,10 @@
 #   PYTHON                interpreter to build the venv with (default: python3)
 set -euo pipefail
 
-BASE_URL="${DEEPBRIDGE_BASE_URL:-https://deepbridge-releases.s3.amazonaws.com}"
+# Regional endpoint on purpose: a bucket outside us-east-1 answers the bare
+# <bucket>.s3.amazonaws.com host with a 301 PermanentRedirect until DNS propagates, which
+# would make the very first install fail. The regional form works immediately.
+BASE_URL="${DEEPBRIDGE_BASE_URL:-https://deepbridge-releases.s3.ap-south-1.amazonaws.com}"
 HOME_DIR="${DEEPBRIDGE_HOME:-$HOME/.deepbridge}"
 BIN_DIR="${DEEPBRIDGE_BIN:-$HOME/.local/bin}"
 PY="${PYTHON:-python3}"
