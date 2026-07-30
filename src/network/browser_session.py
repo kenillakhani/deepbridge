@@ -22,21 +22,35 @@ logger = logging.getLogger(__name__)
 BROWSER_START_TIMEOUT = float(os.getenv("BROWSER_START_TIMEOUT", "300"))
 
 
+def _default_headless() -> bool:
+    """
+    Whether to run Chromium headless, from DEEPSEEK_HEADLESS.
+
+    Headful is the safer default for a FIRST run: login may present an anti-bot challenge
+    that only a human can clear, and you cannot solve what you cannot see. Once the
+    persistent profile holds a valid session, headless is fine (and preferable for a daemon,
+    since it stops a browser window stealing focus on every restart).
+    """
+    val = (os.getenv("DEEPSEEK_HEADLESS") or "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 class BrowserSession:
     """Manages a persistent browser session for auth token and PoW solving."""
 
-    def __init__(self):
+    def __init__(self, headless: Optional[bool] = None):
         self._pw = None
         self._context = None
         self._page = None
         self._user_token = None
         self._auth_token = None
+        self._headless = _default_headless() if headless is None else headless
 
     def start(self):
         from src.browser.launcher import launch_browser
         from src.anti_detection.fingerprint import spoof_fingerprints
 
-        self._pw, self._context = launch_browser(headless=False)
+        self._pw, self._context = launch_browser(headless=self._headless)
         self._page = self._context.new_page()
         spoof_fingerprints(self._page)
 
@@ -68,6 +82,15 @@ class BrowserSession:
             if "log in" in body.lower() or "sign in" in body.lower():
                 return
             if "verification" in body.lower() or "human" in body.lower():
+                if self._headless:
+                    # Nothing to interact with: tell the user how to actually clear this
+                    # instead of silently timing out behind an invisible challenge.
+                    raise RuntimeError(
+                        "DeepSeek is showing an anti-bot challenge, which cannot be solved "
+                        "headless. Re-run once with a visible browser to clear it "
+                        "(`deepbridge start --headful`); the persistent profile then keeps "
+                        "the session and headless works again."
+                    )
                 logger.warning("CAPTCHA — solve it in the browser window")
             time.sleep(2)
 

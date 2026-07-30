@@ -25,7 +25,11 @@ import sys
 import time
 import urllib.request
 
-SETTINGS_PATH = os.path.expanduser("~/.claude/settings.json")
+# Overridable so this can be exercised against a throwaway file. Without the override there
+# is no way to test the wiring except by mutating the developer's OWN live Claude Code
+# config — which, on the machine running Claude Code, changes the session in flight.
+SETTINGS_PATH = os.path.expanduser(
+    os.environ.get("CLAUDE_SETTINGS_PATH", "~/.claude/settings.json"))
 DEFAULT_PROXY_URL = os.environ.get("DEEPSEEK_PROXY_URL", "http://127.0.0.1:5051")
 # Where we stash the pre-DeepSeek base URL so `claude` can restore it.
 SAVED_KEY = "ANTHROPIC_BASE_URL_SAVED_BY_DEEPSEEK_SWITCH"

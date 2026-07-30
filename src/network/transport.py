@@ -57,12 +57,13 @@ def _json_error_code(chunk: bytes) -> Optional[int]:
 class PersistentSession:
     """Thread-safe session: all Playwright work runs on a single dedicated thread."""
 
-    def __init__(self, impersonate: str = "chrome99", proxy: Optional[Dict] = None):
+    def __init__(self, impersonate: str = "chrome99", proxy: Optional[Dict] = None,
+                 headless: Optional[bool] = None):
         from src.network.tls import create_tls_session
         self.tls_session = create_tls_session(impersonate)
         self.impersonate = impersonate
         self.proxy = proxy
-        self.browser_session = BrowserSession()
+        self.browser_session = BrowserSession(headless=headless)
         self._worker_ready = threading.Event()
         self._work_q = queue.Queue()
         # Set when the browser thread fails to start, so callers get a clear error instead

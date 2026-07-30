@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+#
+# `deepbridge` launcher.
+#
+# Resolves the real install directory (following symlinks, since the installer drops a
+# symlink in ~/.local/bin) and runs the CLI with the project's own venv. Using the venv
+# explicitly — rather than whatever `python3` is first on PATH — means the CLI works no
+# matter which environment the user happens to have active.
+set -euo pipefail
+
+# Follow symlinks to find where DeepBridge actually lives.
+target="${BASH_SOURCE[0]}"
+while [[ -L "$target" ]]; do
+  link="$(readlink "$target")"
+  if [[ "$link" == /* ]]; then target="$link"; else target="$(dirname "$target")/$link"; fi
+done
+ROOT="$(cd "$(dirname "$target")/.." && pwd)"
+
+PY="$ROOT/.venv/bin/python"
+if [[ ! -x "$PY" ]]; then
+  # No venv yet: `setup`/`doctor` still need to run and explain what to do.
+  PY="$(command -v python3 || true)"
+  if [[ -z "$PY" ]]; then
+    echo "  python3 not found — install Python 3.10+ and re-run" >&2
+    exit 1
+  fi
+  if [[ "${1:-}" != "setup" && "${1:-}" != "doctor" && "${1:-}" != "version" && -n "${1:-}" ]]; then
+    echo "  DeepBridge is not set up yet in $ROOT" >&2
+    echo "  run: $ROOT/scripts/setup.sh   (or: deepbridge setup)" >&2
+    exit 1
+  fi
+fi
+
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m src.deepbridge.cli.main "$@"
