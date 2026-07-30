@@ -1,6 +1,13 @@
 <div align="center">
 
-# DeepBridge
+```
+██████╗ ███████╗███████╗██████╗ ██████╗ ██████╗ ██╗██████╗  ██████╗ ███████╗
+██╔══██╗██╔════╝██╔════╝██╔══██╗██╔══██╗██╔══██╗██║██╔══██╗██╔════╝ ██╔════╝
+██║  ██║█████╗  █████╗  ██████╔╝██████╔╝██████╔╝██║██║  ██║██║  ███╗█████╗  
+██║  ██║██╔══╝  ██╔══╝  ██╔═══╝ ██╔══██╗██╔══██╗██║██║  ██║██║   ██║██╔══╝  
+██████╔╝███████╗███████╗██║     ██████╔╝██║  ██║██║██████╔╝╚██████╔╝███████╗
+╚═════╝ ╚══════╝╚══════╝╚═╝     ╚═════╝ ╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝ ╚══════╝
+```
 
 **Use DeepSeek as the model behind Claude Code — no API key.**
 
@@ -69,12 +76,83 @@ Mappings live in `~/.deepbridge/data/conversations.db` and are kept 30 days.
 ## How it works
 
 Claude Code expects the Anthropic Messages API. DeepSeek's web chat is a browser app with an
-anti-bot Proof-of-Work and no API. DeepBridge sits between them.
+anti-bot Proof-of-Work and no API. DeepBridge sits between them and translates in both
+directions.
 
+```mermaid
+flowchart TB
+    CC["Claude Code<br/><sub>POST /v1/messages · Anthropic Messages API</sub>"]
+
+    subgraph P ["DeepBridge · one turn"]
+        direction TB
+        AUX["Answer housekeeping calls locally<br/><sub>session titles · autocomplete · quota probes</sub>"]
+        TOOLS["Teach the tools as XML<br/><sub>tiered by relevance · coerced against each JSON Schema</sub>"]
+        SESS["Map to one DeepSeek chat<br/><sub>stable session id → send only the NEW turns</sub>"]
+        UP["Upload attachments<br/><sub>images → vision model · PDFs → text extraction</sub>"]
+        STREAM["Stream the reply<br/><sub>forward text live · hide XML and thinking · detect tool calls</sub>"]
+        AUX --> TOOLS --> SESS --> UP --> STREAM
+    end
+
+    subgraph B ["DeepSeek web session"]
+        direction TB
+        CLIENT["DeepSeekClient<br/><sub>build the payload · parse the p/v SSE stream</sub>"]
+        TRANSPORT["Transport<br/><sub>Chrome TLS · pre-solved PoW · auth recovery</sub>"]
+        DS[("chat.deepseek.com")]
+        CLIENT --> TRANSPORT --> DS
+    end
+
+    CC -->|"system · messages · tools"| P
+    P -->|"prompt + ref_file_ids"| B
+    DS -.->|"streamed text / XML tool call"| P
+    P -.->|"SSE text deltas or a native tool_use block"| CC
 ```
-Claude Code  ──POST /v1/messages──▶  DeepBridge  ──▶  chat.deepseek.com
-             ◀──SSE text / tool_use──            ◀──  (browser · PoW · SSE)
+
+### One turn, step by step
+
+```mermaid
+sequenceDiagram
+    participant C as Claude Code
+    participant D as DeepBridge
+    participant S as DeepSeek Web
+
+    C->>D: POST /v1/messages (full history · tools)
+    Note over D: a housekeeping call?<br/>answer locally, no round-trip
+    Note over D: filter tools · resolve the session · upload attachments
+    D->>S: only the NEW turns (+ a pre-solved PoW token)
+    S-->>D: SSE stream, token by token
+    D-->>C: text deltas, forwarded as they arrive
+    Note over D: a complete tool call appears →<br/>stop reading, hide the XML
+    D-->>C: native tool_use block
+    C->>C: Claude Code runs the tool
+    C->>D: POST /v1/messages + tool_result
+    D->>S: just the result, same DeepSeek chat
+    S-->>D: final answer
+    D-->>C: streamed text · turn ends
 ```
+
+<details>
+<summary>What happens at each step</summary>
+
+1. **The request arrives** at `/v1/messages` and is translated into the proxy's internal shape.
+   `metadata.user_id` carries Claude Code's stable session id — that is what makes resume work.
+2. **Housekeeping short-circuit.** Session titles, autocomplete suggestions and quota probes are
+   recognised by their prompt fingerprint and answered locally. Each would otherwise cost a
+   DeepSeek chat plus a 2-4s PoW solve.
+3. **Tool filtering and teaching.** All core tools are kept, plus any MCP server you actually
+   mention. The survivors are rendered as an XML protocol, tiered so the coding tools get the
+   prompt budget.
+4. **Session mapping.** The session id resolves to one DeepSeek chat, and only the turns it has
+   not seen are replayed — DeepSeek caches the rest server-side.
+5. **Attachments.** Images are uploaded and forked to the vision model; PDFs use text extraction.
+6. **Send.** A pre-solved PoW token is attached and the request goes out over `curl_cffi` with a
+   Chrome TLS fingerprint. The reply is an incremental `p`/`v` patch stream.
+7. **Stream back.** Visible text is forwarded as DeepSeek writes it. Tool-call XML and
+   `<thinking>` blocks are withheld; the moment a complete call parses it becomes a native
+   `tool_use` block and the rest of the upstream reply is abandoned.
+8. **Loop.** Claude Code executes the tool and calls back. The result is folded into the same
+   DeepSeek chat as the next turn, until the task is done.
+
+</details>
 
 Four things carry the weight:
 
