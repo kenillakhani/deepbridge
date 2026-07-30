@@ -13,7 +13,6 @@
 
 [![ci](https://github.com/kenillakhani/deepbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/kenillakhani/deepbridge/actions/workflows/ci.yml)
 ![python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white)
-![tests](https://img.shields.io/badge/tests-175-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 
 A local proxy that speaks Claude Code's API and answers it with
@@ -220,7 +219,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 ```bash
 git clone https://github.com/kenillakhani/deepbridge.git && cd deepbridge
 ./scripts/setup.sh
-PYTHONPATH=. python -m pytest tests/ -q      # 175 tests, fully offline
+PYTHONPATH=. python -m pytest tests/ -q      # fully offline, no browser needed
 ```
 
 The suite needs no browser, network, or DeepSeek credentials — tests build a real proxy around

@@ -9,7 +9,7 @@ probably belong in a fork.
 ```bash
 git clone https://github.com/kenillakhani/deepbridge.git && cd deepbridge
 ./scripts/setup.sh                            # builds .venv, installs deps, fetches Chromium
-PYTHONPATH=. python -m pytest tests/ -q       # 175 tests, ~4 seconds
+PYTHONPATH=. python -m pytest tests/ -q       # a few seconds, fully offline
 ```
 
 You do **not** need DeepSeek credentials, a browser, or a network connection to run the test
