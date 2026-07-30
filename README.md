@@ -1,23 +1,17 @@
 <div align="center">
 
-```
-██████╗ ███████╗███████╗██████╗ ██████╗ ██████╗ ██╗██████╗  ██████╗ ███████╗
-██╔══██╗██╔════╝██╔════╝██╔══██╗██╔══██╗██╔══██╗██║██╔══██╗██╔════╝ ██╔════╝
-██║  ██║█████╗  █████╗  ██████╔╝██████╔╝██████╔╝██║██║  ██║██║  ███╗█████╗  
-██║  ██║██╔══╝  ██╔══╝  ██╔═══╝ ██╔══██╗██╔══██╗██║██║  ██║██║   ██║██╔══╝  
-██████╔╝███████╗███████╗██║     ██████╔╝██║  ██║██║██████╔╝╚██████╔╝███████╗
-╚═════╝ ╚══════╝╚══════╝╚═╝     ╚═════╝ ╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝ ╚══════╝
-```
+# DeepBridge
 
-### Use **DeepSeek** as the model behind **Claude Code** — no API key.
+**Use DeepSeek as the model behind Claude Code — no API key.**
 
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-175_passing-brightgreen?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+[![ci](https://github.com/kenillakhani/deepbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/kenillakhani/deepbridge/actions/workflows/ci.yml)
+![python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white)
+![tests](https://img.shields.io/badge/tests-175-brightgreen)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
 A local proxy that speaks Claude Code's API and answers it with
-[chat.deepseek.com](https://chat.deepseek.com) — real streaming, real tool calling,
-and session resume.
+[chat.deepseek.com](https://chat.deepseek.com).
+Real streaming, real tool calling, session resume.
 
 </div>
 
@@ -32,137 +26,118 @@ deepbridge setup      # your DeepSeek web login (once)
 deepbridge start      # run the proxy and point Claude Code at it
 ```
 
-Restart Claude Code. It's now talking to DeepSeek.
+Restart Claude Code. Done.
 
-> Requires Python 3.10+, macOS or Linux, and a DeepSeek account you own.
-> The installer builds its own venv in `~/.deepbridge` and links `deepbridge`
-> into `~/.local/bin` — it does not touch your system Python.
+Needs Python 3.10+, macOS or Linux, and a DeepSeek account you own. The installer builds its
+own venv in `~/.deepbridge` and links `deepbridge` into `~/.local/bin` — your system Python is
+untouched.
 
-## Use
+## Commands
 
 ```bash
-deepbridge status                # what's running, and which provider Claude Code uses
-deepbridge logs -f               # follow the proxy log
+deepbridge status         # what's running, and which provider Claude Code uses
+deepbridge logs -f        # follow the proxy log
 deepbridge stop
-deepbridge off                   # put Claude Code back on the real Anthropic API
+deepbridge off            # put Claude Code back on the real Anthropic API
+deepbridge doctor         # diagnose a broken install
+deepbridge update         # upgrade, keeping your login and sessions
 
-deepbridge start --headless      # no browser window (after the first login)
-deepbridge start --foreground    # stay attached, logs on this terminal
-deepbridge doctor                # diagnose a broken install
-deepbridge update                # upgrade, keeping your login and sessions
+deepbridge start --headless     # no browser window (after the first login)
+deepbridge start --foreground   # stay attached, logs on this terminal
 ```
 
-`start` runs in the background and hands your shell back (~8s). It only reports success once
-the DeepSeek session is actually logged in — a proxy that's listening but unauthenticated
+`start` runs in the background and hands your shell back (~8s). It reports success only once
+the DeepSeek session is actually logged in — a proxy that is listening but unauthenticated
 would accept a request and fail it. If the port is busy it takes the next free one and points
 Claude Code at that port.
 
----
+## Session resume
 
-## What it does
+`claude --resume` continues the **same** DeepSeek chat, with the context DeepSeek has cached
+server-side.
 
-Claude Code expects the Anthropic Messages API. DeepSeek's web chat is a browser app with an
-anti-bot Proof-of-Work and no API. DeepBridge sits between them:
-
-```mermaid
-flowchart LR
-    CC["Claude Code<br/><sub>POST /v1/messages</sub>"]
-    subgraph P ["DeepBridge"]
-        direction TB
-        AUX["answer housekeeping calls locally<br/><sub>titles · autocomplete · quota</sub>"]
-        TOOLS["teach tools as XML<br/><sub>tiered, schema-aware</sub>"]
-        SESS["map to one DeepSeek chat<br/><sub>send only new turns</sub>"]
-        STREAM["stream text · detect tool calls<br/><sub>hide XML and thinking</sub>"]
-        AUX --> TOOLS --> SESS --> STREAM
-    end
-    DS[("chat.deepseek.com<br/><sub>browser · PoW · SSE</sub>")]
-    CC <--> P <--> DS
+```bash
+deepbridge sessions list          # what maps to what
+deepbridge sessions forget <id>   # next request starts a fresh DeepSeek chat
+deepbridge sessions export        # JSON backup
 ```
 
-Four things make it work:
+Mappings live in `~/.deepbridge/data/conversations.db` and are kept 30 days.
 
-**Real streaming.** Text reaches Claude Code as DeepSeek writes it — token-by-token SSE, not
-a finished reply chopped up afterwards. A tool call is detected mid-stream and emitted as a
-native `tool_use` block; the rest of the upstream reply is abandoned, because anything after a
+---
+
+## How it works
+
+Claude Code expects the Anthropic Messages API. DeepSeek's web chat is a browser app with an
+anti-bot Proof-of-Work and no API. DeepBridge sits between them.
+
+```
+Claude Code  ──POST /v1/messages──▶  DeepBridge  ──▶  chat.deepseek.com
+             ◀──SSE text / tool_use──            ◀──  (browser · PoW · SSE)
+```
+
+Four things carry the weight:
+
+**Real streaming.** Text reaches Claude Code as DeepSeek writes it — token-by-token, not a
+finished reply chopped up afterwards. A tool call is detected mid-stream and emitted as a
+native `tool_use` block, and the rest of the upstream reply is abandoned: anything after a
 complete call can only be the model inventing that tool's result.
 
-**Real tool calling.** DeepSeek-V3 has no native function calling, so it's taught an XML
+**Real tool calling.** DeepSeek-V3 has no native function calling, so it is taught an XML
 protocol. Every non-MCP tool Claude Code sends is supported, tiered so the coding tools get
-the prompt budget (the raw catalog is ~37KB of a 143KB prompt, which is enough to stop a
-mid-tier model emitting calls at all). Parameters are coerced against each tool's real JSON
-Schema, so `TodoWrite`'s array parses as a list while `Edit`'s `old_string` keeps exact bytes.
+the prompt budget — the raw catalog is ~37KB of a 143KB prompt, enough to stop a mid-tier
+model emitting calls at all. Parameters are coerced against each tool's real JSON Schema, so
+`TodoWrite`'s array parses as a list while `Edit`'s `old_string` keeps exact bytes.
 
-**Session resume.** Claude Code is stateless and re-sends the full history every turn;
-DeepSeek's web chat is stateful and caches context server-side. DeepBridge maps one to the
-other and replays only new turns. That mapping is persisted, so `claude --resume` — and a
-proxy restart — continues the *same* DeepSeek chat with its cached context.
+**Session resume.** Claude Code is stateless and re-sends the full history every turn; DeepSeek
+is stateful and caches context server-side. DeepBridge maps one onto the other and replays only
+new turns. The mapping is persisted, so a resume — or a proxy restart — continues the same chat.
 
 **Housekeeping short-circuit.** Claude Code fires background requests (title generation,
 autocomplete, quota probes) at the same endpoint. Each would otherwise cost a DeepSeek chat
-plus a 2-4s PoW solve, so they're recognised by prompt fingerprint and answered locally.
+plus a 2-4s PoW solve, so they are recognised by prompt fingerprint and answered locally.
 
 <details>
-<summary><b>Why a browser is involved</b></summary>
+<summary>Why a browser is involved</summary>
 
-DeepSeek's web endpoints are gated on a Proof-of-Work solved by a WASM web worker, and file
-upload is multipart. Driving the page's own `fetch` gets both for free, with the site's real
-cookies and headers. A persistent Chromium profile logs in once and stays logged in;
-completions themselves go over `curl_cffi` with a Chrome TLS fingerprint.
-
-A background pool pre-solves PoW tokens so most requests don't pay the 2-4s cost.
+DeepSeek's endpoints are gated on a Proof-of-Work solved by a WASM web worker, and file upload
+is multipart. Driving the page's own `fetch` gets both, with the site's real cookies. A
+persistent Chromium profile logs in once and stays logged in; completions go over `curl_cffi`
+with a Chrome TLS fingerprint. A background pool pre-solves PoW tokens so most requests skip
+the 2-4s cost.
 </details>
-
----
-
-## Session resume
-
-```bash
-deepbridge sessions list              # what maps to what, newest first
-deepbridge sessions show <id>         # one mapping in detail
-deepbridge sessions forget <id>       # next request starts a FRESH DeepSeek chat
-deepbridge sessions export [path]     # JSON snapshot (backup / move machines)
-deepbridge sessions prune --days 30
-```
-
-Mappings live in `~/.deepbridge/data/conversations.db` (SQLite, WAL, atomic writes) and are
-kept for 30 days by default. Use `forget` if a DeepSeek chat goes bad and you want a clean
-slate for that conversation only.
 
 ## Configuration
 
-Everything is optional — see [`.env.example`](.env.example) for the full list. The ones that
-matter:
+All optional — see [`.env.example`](.env.example). The ones that matter:
 
 | Variable | Default | |
 |---|---|---|
 | `PROXY_PORT` | `5051` | Port to serve on |
-| `PROXY_HOST` | `127.0.0.1` | **Loopback by default** — the endpoint has no auth and drives your logged-in account |
-| `DEEPSEEK_HEADLESS` | `0` | Run the browser headless (headful first, so you can clear an anti-bot challenge) |
+| `PROXY_HOST` | `127.0.0.1` | **Loopback by default** — no auth, and it drives your logged-in account |
+| `DEEPSEEK_HEADLESS` | `0` | Headful first, so you can clear an anti-bot challenge |
 | `CONVERSATION_TTL_SECONDS` | 30 days | How long a resume mapping is kept |
-| `DEEPSEEK_DEBUG` | off | Dump full prompts to `data/debug/` — contains your source code |
-
----
+| `DEEPSEEK_DEBUG` | off | Dump full prompts to `data/debug/` — includes your source code |
 
 ## Troubleshooting
 
-| Symptom | Cause / fix |
+| Symptom | Fix |
 |---|---|
-| `/health` returns 503 | Still warming up (browser login). It flips to 200 when the session is live |
-| Anti-bot challenge on first login | Run `deepbridge start --headful` and clear it in the window; the profile then keeps the session |
-| `[DeepSeek rate limit] Messages too frequent` | The free web chat throttles rapid requests. Reported as text rather than silence, and deliberately not retried — wait a few seconds and send again |
+| `/health` returns 503 | Still warming up. It flips to 200 when the session is live |
+| Anti-bot challenge on first login | `deepbridge start --headful`, clear it in the window; the profile keeps the session |
+| `[DeepSeek rate limit] Messages too frequent` | The free chat throttles rapid requests. Reported as text rather than silence, and not retried — wait a few seconds |
 | `model may not exist` in Claude Code | Add your model id to `ADVERTISED_MODELS` in `src/deepbridge/api/ops.py` |
 | Resume started a new chat | `deepbridge sessions show <id>` — the mapping was pruned or forgotten |
-| Reply arrives all at once | Something is buffering. Check nothing re-adds `Accept-Encoding: gzip` to the completion request — a compressed stream can't be decoded incrementally |
-| `bad interpreter` after moving the directory | A venv can't be relocated. `./scripts/setup.sh --force` |
+| Reply arrives all at once | Something is buffering. Nothing may re-add `Accept-Encoding: gzip` to the completion request — a compressed stream can't be decoded incrementally |
+| `bad interpreter` after moving the dir | A venv can't be relocated: `./scripts/setup.sh --force` |
 
-`deepbridge doctor` checks all of the above. `deepbridge logs -f` shows what the proxy is
-actually doing.
+`deepbridge doctor` checks all of these.
 
 ---
 
 ## Contributing
 
-Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
 git clone https://github.com/kenillakhani/deepbridge.git && cd deepbridge
@@ -170,19 +145,18 @@ git clone https://github.com/kenillakhani/deepbridge.git && cd deepbridge
 PYTHONPATH=. python -m pytest tests/ -q      # 175 tests, fully offline
 ```
 
-The whole suite runs without a browser, a network, or DeepSeek credentials — tests build a
-real proxy around a scripted fake client. If a change needs a live check, say so in the PR and
-describe what you ran.
+The suite needs no browser, network, or DeepSeek credentials — tests build a real proxy around
+a scripted fake client.
 
 <details>
-<summary><b>Layout</b></summary>
+<summary>Layout</summary>
 
 ```
-bin/deepbridge          the CLI entrypoint (resolves its install dir via symlinks)
+bin/deepbridge          CLI entrypoint (resolves its install dir via symlinks)
 install.sh              curl-pipeable installer
 
 scripts/
-  setup.sh              create/rebuild .venv reproducibly (a venv cannot be moved)
+  setup.sh              create/rebuild .venv (a venv cannot be moved)
   proxy_server.py       proxy entrypoint: build service + app, warm up, serve
   build-release.sh      build the release tarball (used by CI)
   uninstall.sh          remove, restoring Claude Code
@@ -192,13 +166,12 @@ src/deepbridge/
   service.py            ProxyService: tracker, lazy DeepSeek client, metrics, health
   app.py                create_app(service) -> Flask
   api/                  /v1/messages · /health · /sessions · /v1/models
-  core/turn.py          THE translation core (transport-agnostic)
-  core/recovery.py      weak-model recovery: narration-without-a-call, empty stream
+  core/turn.py          the translation core (transport-agnostic)
 
 src/proxy/              format translation, no I/O
   anthropic_api.py      Anthropic ⇄ internal · session id · SSE events
   tool_protocol.py      tiered XML tool prompt + schema-aware parser
-  conversation.py       stateless requests → one stateful DeepSeek chat (resume)
+  conversation.py       stateless requests -> one stateful DeepSeek chat
   store.py              SQLite persistence for the resume mapping
 
 src/api/                DeepSeekClient (chat + chat_stream) · SSE parser
@@ -207,37 +180,41 @@ src/network/            transport (threads, auth/PoW recovery) · browser · PoW
 
 Nothing depends on global state: a `ProxyService` holds the collaborators and
 `create_app(service)` wires the HTTP surface, so an app can be built over a temp store with a
-fake client. That's how the tests run.
+fake client. That is how the tests run.
 </details>
 
-<details>
-<summary><b>Releases</b></summary>
+## Releases
 
-Push a tag; GitHub Actions does the rest.
+Cutting a release is one command — push a tag:
 
 ```bash
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.0.3 && git push origin v1.0.3
 ```
 
-`.github/workflows/deploy.yml` runs the tests, builds the tarball, verifies it ships no
-secrets, and publishes a GitHub Release with the tarball, checksum and `install.sh` attached.
-Nothing is built or uploaded by hand.
-</details>
+[`deploy.yml`](.github/workflows/deploy.yml) then runs the tests, builds the tarball, verifies
+it ships no secrets, publishes a GitHub Release, mirrors the assets to the download host, and
+fetches the published URL anonymously to prove it is actually installable. Nothing is built or
+uploaded by hand, so a release cannot come from an untested commit.
+
+**The tag is the only source of version truth.** There is no `VERSION` file to bump — the
+version is derived from the tag and written into the tarball at build time, so it cannot drift.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md#releases) for the full pipeline and the secrets it needs.
 
 ---
 
-## Notes and limits
+## Limits
 
-- DeepBridge drives chat.deepseek.com's private endpoints and anti-bot PoW. DeepSeek can
-  change the PoW worker or the SSE format at any time, which may require an update here.
-- **DeepSeek-V3 via the web is capable but mid-tier.** It won't match Claude on the hardest
+- DeepBridge drives chat.deepseek.com's private endpoints and anti-bot PoW. DeepSeek can change
+  the PoW worker or the SSE format at any time, which may require an update here.
+- **DeepSeek-V3 via the web is capable but mid-tier.** It will not match Claude on the hardest
   multi-step agentic work. MCP tools surface only when you mention their server.
-- **The free web chat rate-limits rapid requests.** A long agentic loop will hit it;
-  DeepBridge reports it as text rather than stalling, and the conversation survives.
+- **The free web chat rate-limits rapid requests.** A long agentic loop will hit it; DeepBridge
+  reports it as text rather than stalling, and the conversation survives.
 - **Binds `127.0.0.1` by default.** The endpoint has no authentication and drives your
   logged-in DeepSeek account. Override `PROXY_HOST` only with your own auth in front.
-- Single user, single browser session — it handles Claude Code's concurrent requests, but
-  it is not built for multi-user serving.
+- Single user, single browser session. It handles Claude Code's concurrent requests, but is not
+  built for multi-user serving.
 - Use an account you own and respect DeepSeek's Terms of Service.
 
 <div align="center">

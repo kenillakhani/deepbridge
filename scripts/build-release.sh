@@ -19,11 +19,25 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 
+# The version comes from the git tag, never from a file in the repo.
+#
+# There used to be a checked-in VERSION file, and it was a trap: build-release.sh wrote it
+# inside the CI runner so the tarball was right, but that change was never committed back —
+# so the repo's copy only matched the latest release if someone remembered to edit it by hand.
+# Deriving it means there is nothing to keep in sync and nothing to forget.
+#
+# Resolution order: explicit argument (CI passes the tag) > the current tag > the most recent
+# tag plus a -dev suffix, so a local build off an untagged commit is obviously not a release.
 if [[ -n "${1:-}" ]]; then
-  echo "$1" > VERSION
+  VERSION="${1#v}"
+elif VERSION="$(git describe --tags --exact-match 2>/dev/null)"; then
+  VERSION="${VERSION#v}"
+elif LAST="$(git describe --tags --abbrev=0 2>/dev/null)"; then
+  VERSION="${LAST#v}-dev.$(git rev-parse --short HEAD)"
+else
+  VERSION="0.0.0-dev.$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 fi
-VERSION="$(tr -d '[:space:]' < VERSION)"
-[[ -n "$VERSION" ]] || { echo "  VERSION is empty" >&2; exit 1; }
+[[ -n "$VERSION" ]] || { echo "  could not determine a version" >&2; exit 1; }
 
 NAME="deepbridge-$VERSION"
 DIST="$ROOT/dist"
@@ -41,8 +55,6 @@ if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
   git -C "$ROOT" ls-files -z \
     | tar --null -T - -cf - 2>/dev/null \
     | tar -xf - -C "$STAGE/$NAME"
-  # VERSION may be modified-but-uncommitted; make sure the staged copy is current.
-  cp "$ROOT/VERSION" "$STAGE/$NAME/VERSION"
 else
   echo "  (not a git checkout — copying with excludes)"
   tar -cf - \
@@ -50,6 +62,10 @@ else
     --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' \
     -C "$ROOT" . | tar -xf - -C "$STAGE/$NAME"
 fi
+
+# The tarball carries a VERSION file so the installed copy can report itself
+# (`deepbridge version`). Generated from the resolved version, never read from the repo.
+printf '%s' "$VERSION" > "$STAGE/$NAME/VERSION"
 
 # Belt and braces: never ship secrets, a non-relocatable venv, or local state.
 rm -rf "$STAGE/$NAME/.venv" "$STAGE/$NAME/data" "$STAGE/$NAME/dist" \
@@ -65,7 +81,8 @@ Runtime state lives here: conversations.db (resume mappings), browser_profile
 EOF
 
 chmod +x "$STAGE/$NAME/bin/deepbridge" "$STAGE/$NAME/scripts/setup.sh" \
-         "$STAGE/$NAME/scripts/release.sh" 2>/dev/null || true
+         "$STAGE/$NAME/scripts/build-release.sh" \
+         "$STAGE/$NAME/scripts/uninstall.sh" 2>/dev/null || true
 
 # Sanity-check the payload before publishing it.
 for required in bin/deepbridge scripts/proxy_server.py scripts/setup.sh requirements.txt \

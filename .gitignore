@@ -34,3 +34,4 @@ data/debug/
 dist/
 backups/
 .DS_Store
+VERSION

@@ -77,12 +77,46 @@ If it's a model-behaviour issue (wrong tool call, ignored instruction), run with
 **Please scrub before pasting** — debug dumps contain your full prompts, which means your
 source code and `CLAUDE.md`. Never paste your `.env`.
 
+## The pipeline
+
+Two workflows, different triggers:
+
+| | Trigger | Does |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | every push to `main`, every PR | tests on macOS + Linux × Python 3.10/3.13, each test file also standalone, shellcheck, and a real install from a freshly built tarball |
+| [`deploy.yml`](.github/workflows/deploy.yml) | a `v*` tag | tests → build → verify no secrets → GitHub Release → mirror to the download host → verify the public URL |
+
+CI runs on PRs from forks (no secrets, no write access). Deploy runs only on a tag, which
+requires write access to this repository — that is why they are separate files.
+
+### Versioning
+
+**The git tag is the only source of truth.** There is deliberately no `VERSION` file in the
+repo.
+
+There used to be, and it was a trap: `build-release.sh` wrote it inside the CI runner so the
+tarball was correct, but that change was never committed back — so the repo's copy only matched
+the latest release if someone remembered to edit it by hand, and it silently drifted.
+
+Now `build-release.sh` resolves the version itself:
+
+| Situation | Version |
+|---|---|
+| CI passes it explicitly (from the tag) | `1.0.3` |
+| You build on a tagged commit | `1.0.3` |
+| You build on an untagged commit | `1.0.2-dev.86baac6` |
+| No tags at all | `0.0.0-dev.<sha>` |
+
+A `VERSION` file *is* generated into the tarball, so an installed copy can report itself
+(`deepbridge version`). It is written at build time, never read from the repo — nothing to keep
+in sync, so nothing can drift.
+
 ## Releases
 
 Maintainers only: push a tag and CI does the rest.
 
 ```bash
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.0.3 && git push origin v1.0.3
 ```
 
 `.github/workflows/deploy.yml` runs the tests, builds the tarball, verifies it ships no
