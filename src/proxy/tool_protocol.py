@@ -1,20 +1,18 @@
 """
-Prompt-based tool-calling protocol for DeepSeek-V3 (no native function calling).
+Prompt-based tool-calling protocol for DeepSeek-V3 (which has no native function calling).
 
-opencode (via the Vercel AI SDK) does NATIVE function calling: it sends OpenAI-style
-`tools` and expects `tool_calls` back, and it runs the agentic loop and executes tools
-itself. The web DeepSeek model can only take text and return text. So the proxy's job
-is TRANSLATION, not agency:
+Claude Code does NATIVE tool calling: it sends `tools`, expects `tool_use` blocks back, and
+runs the agentic loop itself. DeepSeek's web endpoint only takes text and returns text, so
+this module bridges the two:
 
-  1. Turn opencode's OpenAI `tools` schema into an XML tool-teaching system prompt that
-     DeepSeek can follow  ->  build_tool_system_prompt()
-  2. Parse XML tool calls out of DeepSeek's text reply                 ->  parse_tool_calls()
-  3. Convert a parsed call into OpenAI `tool_calls` shape for opencode ->  to_openai_tool_call()
-  4. Format opencode's returned tool results as a DeepSeek user turn   ->  format_tool_result()
+  1. Turn Claude Code's tool schemas into an XML tool-teaching prompt  -> build_tool_system_prompt()
+  2. Parse XML tool calls out of DeepSeek's text reply                 -> parse_tool_calls()
+  3. Format an executed tool's result as a DeepSeek user turn          -> format_tool_result()
+  4. Decide how much of a partial stream is safe to show the user      -> visible_prefix()
 
 XML tags (Cline/Roo-Code style) are used rather than JSON because they degrade far more
 gracefully for a mid-tier model: each parameter is independently delimited, file content
-between <content>...</content> needs no escaping, and partial/prose-wrapped output can be
+between <content>...</content> needs no escaping, and partial or prose-wrapped output can be
 located rather than requiring byte-perfect JSON.
 """
 import re
@@ -248,7 +246,7 @@ _THINKING_RE = re.compile(r"<thinking>.*?</thinking>", re.DOTALL | re.IGNORECASE
 
 
 def strip_thinking(text: str) -> str:
-    """Remove <thinking>...</thinking> blocks (kept internal, never shown to opencode)."""
+    """Remove <thinking>...</thinking> blocks (internal reasoning, never shown to the user)."""
     return _THINKING_RE.sub("", text or "")
 
 
@@ -619,18 +617,6 @@ def _parse_json_calls(text: str, tool_names: List[str]) -> List[ToolCall]:
 # ---------------------------------------------------------------------------
 # 3 & 4. OpenAI translation + result formatting
 # ---------------------------------------------------------------------------
-
-def to_openai_tool_call(call: ToolCall, call_id: str) -> Dict[str, Any]:
-    """Shape a parsed ToolCall as an OpenAI `tool_calls` array element."""
-    return {
-        "id": call_id,
-        "type": "function",
-        "function": {
-            "name": call.name,
-            "arguments": json.dumps(call.arguments, ensure_ascii=False),
-        },
-    }
-
 
 def format_tool_result(tool_name: str, arg_hint: str, result: str) -> str:
     """

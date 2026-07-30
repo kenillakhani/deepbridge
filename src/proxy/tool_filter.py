@@ -1,7 +1,7 @@
 """
 Relevance-based tool filtering for weak models.
 
-A Claude Code / opencode client with many MCP servers connected sends the FULL tool
+A Claude Code client with many MCP servers connected sends the FULL tool
 catalog on every request — commonly 300-400 tools. DeepSeek-V3 cannot reliably pick the
 right tool from hundreds of options, and the raw catalog (400KB+) drowns the actual task,
 so the model ignores tools entirely and answers in prose.

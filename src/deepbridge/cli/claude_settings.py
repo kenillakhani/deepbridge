@@ -3,11 +3,9 @@
 Toggle Claude Code's model provider between real Anthropic Claude and the local
 DeepSeek proxy, by editing `env.ANTHROPIC_BASE_URL` in ~/.claude/settings.json.
 
-Usage:
-    python scripts/switch_provider.py deepseek   # point Claude Code at the DeepSeek proxy
-    python scripts/switch_provider.py claude      # restore the previous provider
-    python scripts/switch_provider.py toggle      # flip between the two
-    python scripts/switch_provider.py status      # show current provider
+Reached through the CLI: `deepbridge on` / `deepbridge off` / `deepbridge status`.
+Runnable directly for debugging:
+    python -m src.deepbridge.cli.claude_settings deepseek|claude|toggle|status
 
 Safety:
   - The value that was in ANTHROPIC_BASE_URL before switching to DeepSeek is saved

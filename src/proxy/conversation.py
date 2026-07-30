@@ -1,8 +1,8 @@
 """
-Maps opencode's stateless OpenAI requests onto DeepSeek's stateful web session.
+Maps Claude Code's stateless requests onto DeepSeek's stateful web session.
 
 The impedance mismatch this solves:
-  - opencode (OpenAI semantics) sends the FULL message history on every request.
+  - Claude Code sends the FULL message history on every request.
   - DeepSeek web is stateful: you create a `chat_session_id`, then send only the NEW
     turn each time with `parent_message_id` pointing at the prior response. The server
     keeps (and CACHES) the accumulated context — that server-side cache is the closest
@@ -106,7 +106,7 @@ class TurnPlan:
 
 
 class ConversationTracker:
-    """Thread-safe registry mapping opencode conversations to DeepSeek sessions."""
+    """Thread-safe registry mapping client conversations to DeepSeek sessions."""
 
     # Default TTL is 30 days, not an hour: these mappings ARE the resume feature, and
     # Claude Code sessions get resumed days after they were last touched. A short TTL
@@ -140,7 +140,7 @@ class ConversationTracker:
         Conversation identity. Prefer an explicit stable key (Claude Code's
         metadata.user_id session component — verified stable across a session's turns and
         distinct between sessions). Fall back to a fingerprint of the first turn for
-        clients that send no such key (e.g. opencode).
+        clients that send no such key.
         """
         if explicit_key:
             return f"cid:{explicit_key}"

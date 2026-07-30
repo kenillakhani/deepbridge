@@ -145,14 +145,6 @@ def sse_tool_uses(body: str):
     return tools
 
 
-def openai_text(body: str) -> str:
-    """Concatenate content deltas from an OpenAI-format SSE body."""
-    return "".join(
-        (o.get("choices") or [{}])[0].get("delta", {}).get("content") or ""
-        for o in sse_events(body)
-    )
-
-
 def anthropic_request(messages, session_id="S-TEST", tools=None, stream=True, **kw):
     """An Anthropic /v1/messages body shaped the way Claude Code sends one."""
     import json

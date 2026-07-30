@@ -73,7 +73,7 @@ class PersistentSession:
         # The CDP-intercept fallback NAVIGATES the shared page; if two chat requests
         # interleave, one navigation destroys the other's JS execution context
         # ("Execution context was destroyed, most likely because of a navigation").
-        # Concurrent clients (Claude Code, opencode) fire parallel requests, so the
+        # Claude Code fires parallel requests (main loop + background calls), so the
         # browser-PoW phase must be atomic per request.
         self._chat_lock = threading.Lock()
         self._worker = threading.Thread(target=self._browser_worker, daemon=True)

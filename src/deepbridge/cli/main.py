@@ -433,16 +433,30 @@ def cmd_logs(args) -> int:
 # on / off — the Claude Code wiring
 # ---------------------------------------------------------------------------
 
-def _switch_provider(argv: list) -> int:
+def _claude_settings_cmd(argv: list, env_extra: dict = None, quiet: bool = False):
+    """
+    Run the ~/.claude/settings.json helper as a module.
+
+    Invoked as a subprocess rather than imported because it reads its target path from the
+    environment at import time, and `on`/`off` need to vary that per call.
+    """
     root = project_root()
-    script = os.path.join(root, "scripts", "switch_provider.py")
     env = os.environ.copy()
     env["PYTHONPATH"] = root
+    if env_extra:
+        env.update(env_extra)
     try:
-        return subprocess.run([venv_python(root), script] + argv, env=env).returncode
+        return subprocess.run(
+            [venv_python(root), "-m", "src.deepbridge.cli.claude_settings"] + argv,
+            env=env, capture_output=quiet, text=True)
     except (OSError, subprocess.SubprocessError) as e:
-        fail(f"could not run switch_provider: {e}")
-        return 1
+        fail(f"could not update Claude Code settings: {e}")
+        return None
+
+
+def _switch_provider(argv: list) -> int:
+    r = _claude_settings_cmd(argv)
+    return r.returncode if r is not None else 1
 
 
 def _running_inside_claude_code() -> bool:
@@ -462,21 +476,14 @@ def _wire_claude(port: int, quiet: bool = True) -> None:
         info(f"      repointing it now would switch this session's provider mid-conversation.")
         info(f"      when ready, run from a normal terminal:  deepbridge on --port {port}")
         return
-    env = os.environ.copy()
-    env["DEEPSEEK_PROXY_URL"] = f"http://127.0.0.1:{port}"
-    root = project_root()
-    script = os.path.join(root, "scripts", "switch_provider.py")
-    env["PYTHONPATH"] = root
-    try:
-        r = subprocess.run([venv_python(root), script, "deepseek"],
-                           env=env, capture_output=quiet, text=True)
-        if r.returncode == 0:
-            ok("Claude Code pointed at DeepBridge")
-        else:
-            warn("could not update ~/.claude/settings.json automatically")
-            info(f"run manually: python {script} deepseek")
-    except (OSError, subprocess.SubprocessError) as e:
-        warn(f"could not wire Claude Code: {e}")
+    r = _claude_settings_cmd(["deepseek"],
+                             {"DEEPSEEK_PROXY_URL": f"http://127.0.0.1:{port}"},
+                             quiet=quiet)
+    if r is not None and r.returncode == 0:
+        ok("Claude Code pointed at DeepBridge")
+    elif r is not None:
+        warn("could not update ~/.claude/settings.json automatically")
+        info("run manually: deepbridge on")
 
 
 def claude_settings_path() -> str:
@@ -528,10 +535,11 @@ def cmd_off(args) -> int:
 
 def cmd_sessions(args) -> int:
     root = project_root()
-    script = os.path.join(root, "scripts", "sessions.py")
     env = os.environ.copy()
     env["PYTHONPATH"] = root
-    return subprocess.run([venv_python(root), script] + args.args, env=env).returncode
+    return subprocess.run(
+        [venv_python(root), "-m", "src.deepbridge.cli.sessions"] + args.args,
+        env=env).returncode
 
 
 def cmd_doctor(args) -> int:
@@ -612,19 +620,28 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+REPO = os.getenv("DEEPBRIDGE_REPO", "kenillakhani/deepbridge")
+INSTALL_URL = os.getenv(
+    "DEEPBRIDGE_INSTALL_URL",
+    f"https://github.com/{REPO}/releases/latest/download/install.sh")
+
+
 def cmd_update(args) -> int:
-    """Re-run the installer, which fetches and swaps in the latest release."""
-    url = os.getenv("DEEPBRIDGE_INSTALL_URL")
+    """
+    Re-run the installer, which fetches and swaps in the latest release.
+
+    The installer preserves .env and data/, so updating never costs the user their
+    credentials, browser login, or saved sessions.
+    """
     head("Updating DeepBridge")
-    if not url:
-        info("set DEEPBRIDGE_INSTALL_URL to your install.sh location, or re-run:")
-        info("  curl -fsSL <your-install-url>/install.sh | bash")
-        return 1
     if not shutil.which("curl"):
         fail("curl not found")
         return 1
-    info(f"fetching {url}")
-    return subprocess.run(f"curl -fsSL {url} | bash", shell=True).returncode
+    info(f"fetching {INSTALL_URL}")
+    rc = subprocess.run(f"curl -fsSL {INSTALL_URL} | bash", shell=True).returncode
+    if rc == 0:
+        ok("updated — your login and saved sessions were kept")
+    return rc
 
 
 def cmd_uninstall(args) -> int:

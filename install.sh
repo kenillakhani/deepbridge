@@ -2,7 +2,7 @@
 #
 # DeepBridge installer.
 #
-#   curl -fsSL https://<your-bucket>/install.sh | bash
+#   curl -fsSL https://github.com/kenillakhani/deepbridge/releases/latest/download/install.sh | bash
 #
 # Downloads the release tarball, builds a self-contained venv, fetches Chromium, and links
 # `deepbridge` onto your PATH. Re-running it upgrades in place: the install directory is
@@ -10,17 +10,17 @@
 # carried across, so you never re-enter credentials or log in again.
 #
 # Environment overrides:
-#   DEEPBRIDGE_BASE_URL   where install.sh and the tarballs live (default: baked in below)
-#   DEEPBRIDGE_VERSION    version to install (default: whatever VERSION says upstream)
+#   DEEPBRIDGE_VERSION    version to install (default: the latest release)
+#   DEEPBRIDGE_BASE_URL   download base (default: the latest GitHub release; used by CI)
 #   DEEPBRIDGE_HOME       install directory (default: ~/.deepbridge)
 #   DEEPBRIDGE_BIN        symlink directory (default: ~/.local/bin)
 #   PYTHON                interpreter to build the venv with (default: python3)
 set -euo pipefail
 
-# Regional endpoint on purpose: a bucket outside us-east-1 answers the bare
-# <bucket>.s3.amazonaws.com host with a 301 PermanentRedirect until DNS propagates, which
-# would make the very first install fail. The regional form works immediately.
-BASE_URL="${DEEPBRIDGE_BASE_URL:-https://deepbridge-releases.s3.ap-south-1.amazonaws.com}"
+REPO="${DEEPBRIDGE_REPO:-kenillakhani/deepbridge}"
+# `releases/latest/download/<asset>` always resolves to the newest release, so the published
+# install command never has to change when a version ships.
+BASE_URL="${DEEPBRIDGE_BASE_URL:-https://github.com/$REPO/releases/latest/download}"
 HOME_DIR="${DEEPBRIDGE_HOME:-$HOME/.deepbridge}"
 BIN_DIR="${DEEPBRIDGE_BIN:-$HOME/.local/bin}"
 PY="${PYTHON:-python3}"
@@ -82,9 +82,16 @@ ok "python $("$PY" -c 'import sys;print(sys.version.split()[0])')"
 # ---------------------------------------------------------------------------
 VERSION="${DEEPBRIDGE_VERSION:-}"
 if [[ -z "$VERSION" ]]; then
+  # A local test bucket publishes a VERSION file; a GitHub release does not, so fall back to
+  # asking the API for the latest tag. Both paths are supported so CI can install from a
+  # locally served tarball without a network round-trip to GitHub.
   VERSION="$(curl -fsSL "$BASE_URL/VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
-  [[ -n "$VERSION" ]] || die "could not determine the latest version from $BASE_URL/VERSION"
 fi
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
+    | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -1)"
+fi
+[[ -n "$VERSION" ]] || die "could not determine the latest version (set DEEPBRIDGE_VERSION=x.y.z)"
 say "version    $VERSION"
 
 TMP="$(mktemp -d)"
@@ -141,7 +148,11 @@ mv "$SRC" "$HOME_DIR"
 
 if (( UPGRADE )); then
   for keep in data .env; do
-    [[ -e "$TMP/preserve/$keep" ]] && rm -rf "$HOME_DIR/$keep" && mv "$TMP/preserve/$keep" "$HOME_DIR/" || true
+    # ${HOME_DIR:?} aborts if the variable is somehow empty, rather than expanding to "/"
+    # and running rm -rf on the filesystem root.
+    [[ -e "$TMP/preserve/$keep" ]] \
+      && rm -rf "${HOME_DIR:?}/$keep" \
+      && mv "$TMP/preserve/$keep" "$HOME_DIR/" || true
   done
   ok "carried over your credentials, browser profile and saved sessions"
   rm -rf "$HOME_DIR.old"

@@ -1,0 +1,100 @@
+name: deploy
+
+# Cutting a release is a single action: push a tag.
+#
+#     git tag v1.0.1 && git push origin v1.0.1
+#
+# This workflow then runs the tests, builds the tarball, and publishes a GitHub Release with
+# the tarball, its checksum, and install.sh attached. install.sh downloads from
+# `releases/latest/download/...`, so the published install command never changes between
+# versions.
+#
+# Nothing is built or uploaded by hand, so a release cannot be made from a dirty working
+# tree or an untested commit — the tag is the only trigger.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (without the leading v), e.g. 1.0.1"
+        required: true
+
+permissions:
+  contents: write        # needed to create the Release and upload assets
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Playwright's browser is NOT needed: the whole suite runs offline against a fake
+      # DeepSeek client, which is what makes it usable in CI at all.
+      - name: Run tests
+        run: PYTHONPATH=. python -m pytest tests/ -q
+
+      - name: Resolve the version
+        id: version
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"      # v1.0.1 -> 1.0.1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing $VERSION"
+
+      # The tag is the source of truth for the version, so VERSION in the repo is written
+      # from it rather than trusted to have been bumped by hand.
+      - name: Build the release tarball
+        run: |
+          chmod +x scripts/build-release.sh
+          ./scripts/build-release.sh "${{ steps.version.outputs.version }}"
+
+      - name: Verify the tarball ships no secrets
+        run: |
+          set -e
+          TARBALL="dist/deepbridge-${{ steps.version.outputs.version }}.tar.gz"
+          # A leaked .env or a bundled venv would be shipped to every user, so fail loudly
+          # rather than publish. (build-release.sh also checks; this is the backstop.)
+          if tar -tzf "$TARBALL" | grep -Eq '(^|/)\.env$'; then
+            echo "::error::.env is present in the tarball"; exit 1
+          fi
+          if tar -tzf "$TARBALL" | grep -q '\.venv/'; then
+            echo "::error::.venv is present in the tarball"; exit 1
+          fi
+          for required in bin/deepbridge scripts/proxy_server.py scripts/setup.sh; do
+            tar -tzf "$TARBALL" | grep -q "/$required$" \
+              || { echo "::error::missing $required"; exit 1; }
+          done
+          echo "tarball contents verified"
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          name: DeepBridge v${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/deepbridge-${{ steps.version.outputs.version }}.tar.gz
+            dist/deepbridge-${{ steps.version.outputs.version }}.tar.gz.sha256
+            install.sh
+
+      - name: Installation command
+        run: |
+          echo "### Released v${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
+          echo "curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | bash" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

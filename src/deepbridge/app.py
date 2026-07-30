@@ -15,7 +15,6 @@ from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from src.deepbridge.api import anthropic as anthropic_bp
-from src.deepbridge.api import openai as openai_bp
 from src.deepbridge.api import ops as ops_bp
 
 logger = logging.getLogger(__name__)
@@ -53,7 +52,6 @@ def create_app(service, max_request_bytes: int = 32 * 1024 * 1024) -> Flask:
     app.config["MAX_CONTENT_LENGTH"] = max_request_bytes
 
     app.register_blueprint(anthropic_bp.bp)
-    app.register_blueprint(openai_bp.bp)
     app.register_blueprint(ops_bp.bp)
 
     @app.errorhandler(413)

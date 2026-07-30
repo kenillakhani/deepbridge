@@ -8,7 +8,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.proxy.tool_protocol import (
     build_tool_system_prompt,
     parse_tool_calls,
-    to_openai_tool_call,
     format_tool_result,
     strip_thinking,
 )
@@ -166,15 +165,6 @@ def test_json_call_unknown_name_ignored():
     text = 'someRandomFunc({"x": 1})'
     assert parse_tool_calls(text, TOOLS) == []
 
-
-def test_to_openai_shape():
-    from src.proxy.tool_protocol import ToolCall
-    tc = ToolCall(name="Bash", arguments={"command": "ls -la"})
-    oai = to_openai_tool_call(tc, "call_123")
-    assert oai["id"] == "call_123"
-    assert oai["type"] == "function"
-    assert oai["function"]["name"] == "Bash"
-    assert json.loads(oai["function"]["arguments"]) == {"command": "ls -la"}
 
 
 def test_format_tool_result():

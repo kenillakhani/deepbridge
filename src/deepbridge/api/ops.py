@@ -14,9 +14,36 @@ logger = logging.getLogger(__name__)
 
 bp = Blueprint("ops", __name__)
 
+MODEL_ID = "deepseek-chat"
+
+# Claude Code probes /v1/models for the exact model id it is configured with and refuses to
+# start if it is absent. The proxy ignores the model field entirely (everything routes to
+# DeepSeek), so the common Claude ids are advertised alongside deepseek-chat.
+ADVERTISED_MODELS = [
+    MODEL_ID,
+    "claude-opus-4-8", "claude-opus-4-8[1m]",
+    "claude-opus-4-7", "claude-sonnet-5", "claude-haiku-4-5",
+    "claude-3-5-haiku-20241022",   # Claude Code's small/background model
+]
+
 
 def _service():
     return current_app.extensions["deepbridge"]
+
+
+@bp.get("/v1/models")
+def list_models():
+    return jsonify({"object": "list", "data": [
+        {"id": m, "object": "model", "created": 1686935002, "owned_by": "deepbridge"}
+        for m in ADVERTISED_MODELS
+    ]})
+
+
+@bp.get("/v1/models/<path:model_id>")
+def get_model(model_id):
+    """Claude Code may GET a specific model to confirm it exists — always affirm."""
+    return jsonify({"id": model_id, "object": "model", "created": 1686935002,
+                    "owned_by": "deepbridge"})
 
 
 @bp.get("/health")

@@ -319,7 +319,7 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 
 def _switch_env(tmp):
-    """Point switch_provider at a throwaway settings file + backup dir."""
+    """Point the settings helper at a throwaway file + backup dir."""
     claude_dir = os.path.join(tmp, "claude")
     os.makedirs(claude_dir, exist_ok=True)
     settings = os.path.join(claude_dir, "settings.json")
@@ -331,9 +331,9 @@ def _switch_env(tmp):
 
 
 def _reload_switch():
-    """Re-import switch_provider so it picks up the patched env vars."""
+    """Re-import the settings helper so it picks up the patched env vars."""
     import importlib
-    import scripts.switch_provider as sp
+    import src.deepbridge.cli.claude_settings as sp
     return importlib.reload(sp)
 
 

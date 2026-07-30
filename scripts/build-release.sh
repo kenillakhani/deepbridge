@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 #
-# Build a release tarball (and checksum) ready to upload to S3.
+# Build a release tarball (and checksum) for a GitHub Release.
 #
-#   ./scripts/release.sh              # build dist/deepbridge-<VERSION>.tar.gz
-#   ./scripts/release.sh 1.2.0        # set the version, then build
+#   ./scripts/build-release.sh              # build dist/deepbridge-<VERSION>.tar.gz
+#   ./scripts/build-release.sh 1.2.0        # set the version, then build
 #
-# The tarball is SOURCE ONLY. It deliberately excludes .venv (a venv hardcodes absolute
-# paths and cannot be relocated — install.sh builds a fresh one), data/ (the logged-in
-# browser profile, the resume database, debug dumps) and .env (credentials). Shipping any of
-# those would either break on the target machine or leak the maintainer's own session.
+# Normally you do NOT run this by hand: .github/workflows/deploy.yml runs it on a tag push and
+# attaches the output to the Release. It is here so a release is reproducible locally and so
+# CI has nothing bespoke in it.
 #
-# Upload (example):
-#   aws s3 cp dist/deepbridge-1.2.0.tar.gz         s3://BUCKET/ --acl public-read
-#   aws s3 cp dist/deepbridge-1.2.0.tar.gz.sha256  s3://BUCKET/ --acl public-read
-#   aws s3 cp install.sh                            s3://BUCKET/ --acl public-read
-#   printf '1.2.0' | aws s3 cp - s3://BUCKET/VERSION --acl public-read
+# The tarball is SOURCE ONLY. It deliberately excludes .venv (a venv hardcodes absolute paths
+# and cannot be relocated — install.sh builds a fresh one), data/ (the logged-in browser
+# profile, the resume database, debug dumps) and .env (credentials). Shipping any of those
+# would either break on the target machine or leak the maintainer's own session, so the build
+# FAILS rather than publish them.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -91,12 +90,9 @@ SIZE="$(du -h "$TARBALL" | awk '{print $1}')"
 echo "  wrote  $TARBALL  ($SIZE)"
 echo "  wrote  $TARBALL.sha256"
 echo
-echo "  Upload:"
-echo "    aws s3 cp $TARBALL         s3://\$BUCKET/ --acl public-read"
-echo "    aws s3 cp $TARBALL.sha256  s3://\$BUCKET/ --acl public-read"
-echo "    aws s3 cp install.sh       s3://\$BUCKET/ --acl public-read"
-echo "    printf '$VERSION' | aws s3 cp - s3://\$BUCKET/VERSION --acl public-read"
+echo "  Release it:"
+echo "    git tag v$VERSION && git push origin v$VERSION"
 echo
-echo "  Users then run:"
-echo "    curl -fsSL https://\$BUCKET/install.sh | bash"
+echo "  CI then publishes the Release and users install with:"
+echo "    curl -fsSL https://github.com/kenillakhani/deepbridge/releases/latest/download/install.sh | bash"
 echo

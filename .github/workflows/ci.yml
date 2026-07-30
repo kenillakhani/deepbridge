@@ -1,0 +1,111 @@
+name: ci
+
+# Runs on every push and pull request. Separate from deploy.yml because the triggers differ:
+# this must run on PRs from forks (where no write permissions exist), while deploy.yml runs
+# only on a tag and needs `contents: write` to publish a Release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The proxy drives a local browser and a local HTTP server, so both supported
+        # platforms are exercised. 3.10 is the documented floor; 3.13 is what development
+        # happens on.
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # No `playwright install` here: the suite is fully offline against a fake DeepSeek
+      # client, which is deliberate — tests that needed a real browser and a real login
+      # could never run in CI.
+      - name: Run tests
+        run: PYTHONPATH=. python -m pytest tests/ -q
+
+      - name: Check every test file passes standalone
+        # Catches cross-test state leaking through a shared fixture: the suite can pass as a
+        # whole while an individual file depends on another having run first.
+        run: |
+          set -e
+          for f in tests/test_*.py; do
+            PYTHONPATH=. python -m pytest "$f" -q > /dev/null || {
+              echo "::error::$f fails in isolation"; exit 1; }
+          done
+          echo "all test files pass standalone"
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint the shell scripts
+        # install.sh is piped straight into bash on users' machines, so a shell bug there is
+        # a bug in the first thing anyone runs.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y shellcheck
+          shellcheck --severity=warning install.sh scripts/*.sh bin/deepbridge
+
+  install-smoke:
+    # Proves the published artifact actually installs, using the same tarball users get.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build a release tarball
+        run: |
+          chmod +x scripts/build-release.sh
+          ./scripts/build-release.sh 0.0.0-ci
+
+      - name: Serve it locally and install from it
+        run: |
+          set -e
+          mkdir -p /tmp/bucket
+          cp dist/deepbridge-0.0.0-ci.tar.gz* install.sh /tmp/bucket/
+          printf '0.0.0-ci' > /tmp/bucket/VERSION
+          (cd /tmp/bucket && python -m http.server 8899 &)
+          sleep 3
+          DEEPBRIDGE_BASE_URL=http://127.0.0.1:8899 \
+          DEEPBRIDGE_HOME=/tmp/dbhome/.deepbridge \
+          DEEPBRIDGE_BIN=/tmp/dbhome/.local/bin \
+          bash install.sh
+
+      - name: The installed CLI must run
+        run: |
+          set -e
+          export PATH="/tmp/dbhome/.local/bin:$PATH"
+          deepbridge version
+          # doctor exits non-zero because no credentials are configured, which is correct on a
+          # fresh install — assert it REPORTS that rather than crashing.
+          out="$(deepbridge doctor || true)"
+          echo "$out"
+          echo "$out" | grep -q "no credentials" \
+            || { echo "::error::doctor did not report the missing credentials"; exit 1; }
+          echo "$out" | grep -q "deps       installed" \
+            || { echo "::error::doctor did not confirm the dependencies"; exit 1; }

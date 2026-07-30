@@ -7,8 +7,8 @@ JSON message with content blocks, or an SSE stream of message_start / content_bl
 message_delta / message_stop events.
 
 This module converts between that wire format and the internal OpenAI-shaped
-representation the proxy already uses (so `run_turn` is shared across opencode and Claude
-Code). It does NOT talk to DeepSeek — it only reshapes requests and responses.
+representation the proxy uses internally. It does NOT talk to DeepSeek — it only reshapes
+requests and responses.
 
 Anthropic request shape (relevant parts):
   {
@@ -54,7 +54,7 @@ def conversation_id_from_metadata(data: Dict[str, Any]) -> str:
          (the actual v2.x wire format — verified against real captures). Use `session_id`.
       2. A template string: `user_<userID>_account_<accountUuid>_session_<sessionId>`
          (seen in the binary). Use the `_session_` tail.
-    Returns "" when absent (e.g. opencode) so the tracker falls back to content-hashing.
+    Returns "" when absent so the tracker falls back to content-hashing.
     """
     meta = data.get("metadata") or {}
     uid = meta.get("user_id")

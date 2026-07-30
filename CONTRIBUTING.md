@@ -1,0 +1,103 @@
+# Contributing
+
+Thanks for wanting to help. This is a small, focused tool: **use DeepSeek as the model behind
+Claude Code**. Changes that sharpen that are very welcome; changes that broaden the scope
+probably belong in a fork.
+
+## Getting set up
+
+```bash
+git clone https://github.com/kenillakhani/deepbridge.git && cd deepbridge
+./scripts/setup.sh                            # builds .venv, installs deps, fetches Chromium
+PYTHONPATH=. python -m pytest tests/ -q       # 175 tests, ~4 seconds
+```
+
+You do **not** need DeepSeek credentials, a browser, or a network connection to run the test
+suite. Tests build a real proxy around a scripted fake client, so everything is exercised
+offline. If you want to run the real thing:
+
+```bash
+./bin/deepbridge setup
+./bin/deepbridge start --foreground           # logs on your terminal
+```
+
+> Run `deepbridge start` from a **normal terminal**, not from inside a Claude Code session.
+> It rewrites `ANTHROPIC_BASE_URL`, which would switch the provider for the session running
+> the command. The CLI detects this and refuses, but it's worth knowing why.
+
+## Before you open a PR
+
+```bash
+PYTHONPATH=. python -m pytest tests/ -q                    # everything passes
+for f in tests/test_*.py; do PYTHONPATH=. python -m pytest "$f" -q; done   # each file alone
+shellcheck --severity=warning install.sh scripts/*.sh bin/deepbridge
+```
+
+The per-file run matters: the suite can pass as a whole while an individual file silently
+depends on another having run first. CI enforces both.
+
+## What makes a good PR here
+
+**Say what you actually verified.** Much of this codebase exists because a plausible-looking
+fix turned out to be wrong against the live endpoint. "Tests pass" and "I ran it against real
+DeepSeek and saw X" are very different claims — please distinguish them.
+
+**Fix causes, not symptoms.** A few examples of the difference, all real:
+
+- Streaming looked broken because `resp.text` blocks until the whole body arrives. The fix was
+  a streaming read, not a smaller chunk size.
+- The first token took 7s because DeepSeek honours `Accept-Encoding: gzip` and a compressed
+  stream can't be decoded incrementally. The fix was `identity`, not a longer timeout.
+- The model kept re-running a tool it already had results for because the prompt only ever
+  explained how to *call* tools. The fix was a result-oriented reminder, not a retry.
+
+**Add a regression test for anything you fix.** Ideally one that fails against the old code —
+that's the only way to know the test tests the bug.
+
+**Match the surrounding style.** Comments here explain *why*, and especially why the obvious
+approach was wrong. If a line looks strange, there's usually a reason and it should be written
+down.
+
+## Things to be careful with
+
+| Area | Why |
+|---|---|
+| `src/network/transport.py` | Threads + Playwright. Playwright objects belong to the thread that made them, and results are routed per-call for a reason (a shared queue mis-delivered them). |
+| `src/proxy/tool_protocol.py` | The parser has non-obvious cases: two calls to the same tool, a value containing the tool's own close tag, exact-whitespace `Edit`. Read the tests before changing the scanning logic. |
+| `parent_message_id` | DeepSeek validates it as a u32 **integer**. Stringifying it 422s the next turn. |
+| `~/.claude/settings.json` | Writes are atomic, back up first, and restore whatever was there before (which may be someone else's auth proxy). Don't simplify this. |
+| Prompt text | The footers and tool descriptions are tuned against live behaviour. Changing wording changes reliability — please measure over several runs, not one. |
+
+## Reporting a bug
+
+`deepbridge doctor` output plus the relevant part of `deepbridge logs` is usually enough.
+If it's a model-behaviour issue (wrong tool call, ignored instruction), run with
+`DEEPSEEK_DEBUG=1` and include the prompt/reply from `data/debug/`.
+
+**Please scrub before pasting** — debug dumps contain your full prompts, which means your
+source code and `CLAUDE.md`. Never paste your `.env`.
+
+## Releases
+
+Maintainers only: push a tag and CI does the rest.
+
+```bash
+git tag v1.0.1 && git push origin v1.0.1
+```
+
+`.github/workflows/deploy.yml` runs the tests, builds the tarball, verifies it ships no
+secrets, and publishes a GitHub Release. Nothing is built or uploaded by hand.
+
+## Scope
+
+Deliberately **not** in scope:
+
+- Other clients (opencode, Cursor, generic OpenAI tools). An earlier version had an
+  OpenAI-compatible endpoint; it was never properly tested, so it was removed rather than
+  left as a claim we couldn't back.
+- Other backends. This is a DeepSeek adapter.
+- Anything that needs a paid API key — the entire point is that this doesn't.
+
+## License
+
+By contributing you agree your work is licensed under the [MIT License](LICENSE).

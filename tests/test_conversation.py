@@ -37,7 +37,7 @@ def test_continuation_sends_only_new_turns():
     plan1 = t.plan_turn(msgs, SYS)
     t.commit(plan1, ds_session_id="S1", new_parent_id="M1")
 
-    # opencode now sends: original user + assistant reply + a new user turn.
+    # The client now sends: original user + assistant reply + a new user turn.
     msgs2 = [_u("hello"), _a("hi there"), _u("now do X")]
     plan2 = t.plan_turn(msgs2, SYS)
     assert plan2.is_new_session is False
@@ -233,7 +233,7 @@ def test_eviction_removes_from_store():
 
 
 def test_no_store_still_works():
-    """The tracker must function with no store (opencode / tests / store disabled)."""
+    """The tracker must function with no store (tests, or persistence disabled)."""
     t = ConversationTracker()  # store=None
     p1 = t.plan_turn([_u("hi")], SYS, conversation_id="S")
     t.commit(p1, "DS", 1)

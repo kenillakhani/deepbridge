@@ -1,5 +1,5 @@
 """
-Render opencode message turns into the single `prompt` string DeepSeek expects per call.
+Render message turns into the single `prompt` string DeepSeek expects per call.
 
 DeepSeek's web `chat()` takes one prompt at a time and keeps prior context server-side
 (via parent_message_id). So for a continuation we only render the NEW turns, and we do

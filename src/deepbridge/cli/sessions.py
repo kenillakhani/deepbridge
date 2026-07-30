@@ -10,13 +10,13 @@ move it between machines, and drop a mapping whose DeepSeek chat has gone bad.
 Works directly against data/conversations.db, so it does NOT require the proxy to be
 running (useful when the proxy is wedged and you want a clean slate).
 
-Usage:
-    python scripts/sessions.py list [--all]
-    python scripts/sessions.py show <session-id>
-    python scripts/sessions.py forget <session-id>
-    python scripts/sessions.py export [path]
-    python scripts/sessions.py import <path>
-    python scripts/sessions.py prune [--days N]
+Reached through the CLI:
+    deepbridge sessions list [--all]
+    deepbridge sessions show <session-id>
+    deepbridge sessions forget <session-id>
+    deepbridge sessions export [path]
+    deepbridge sessions import <path>
+    deepbridge sessions prune [--days N]
 """
 import argparse
 import os
@@ -27,8 +27,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.proxy.store import ConversationStore
 
-_DB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                   "data", "conversations.db")
+# This file lives at src/deepbridge/cli/, so the project root is four levels up.
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+_DB = os.environ.get("DEEPBRIDGE_DB") or os.path.join(_ROOT, "data", "conversations.db")
 
 
 def _age(seconds: float) -> str:
