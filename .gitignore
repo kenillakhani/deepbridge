@@ -33,3 +33,4 @@ data/debug/
 *.mjs
 dist/
 backups/
+.DS_Store
