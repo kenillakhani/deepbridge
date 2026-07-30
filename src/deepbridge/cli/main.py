@@ -627,6 +627,17 @@ def cmd_update(args) -> int:
     return subprocess.run(f"curl -fsSL {url} | bash", shell=True).returncode
 
 
+def cmd_uninstall(args) -> int:
+    """Remove DeepBridge (keeps credentials and sessions unless --purge)."""
+    root = project_root()
+    script = os.path.join(root, "scripts", "uninstall.sh")
+    if not os.path.exists(script):
+        fail(f"uninstaller not found at {script}")
+        return 1
+    argv = [script] + (["--purge"] if args.purge else [])
+    return subprocess.run(argv).returncode
+
+
 def cmd_version(args) -> int:
     root = project_root()
     v = "unknown"
@@ -724,6 +735,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("update", help="update to the latest release")
     s.set_defaults(fn=cmd_update)
+
+    s = sub.add_parser("uninstall", help="remove DeepBridge")
+    s.add_argument("--purge", action="store_true",
+                   help="also delete credentials, browser profile and saved sessions")
+    s.set_defaults(fn=cmd_uninstall)
 
     s = sub.add_parser("version", help="print the version")
     s.set_defaults(fn=cmd_version)

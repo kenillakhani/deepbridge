@@ -17,7 +17,7 @@
 ![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?style=for-the-badge&logo=playwright&logoColor=white)
 ![curl_cffi](https://img.shields.io/badge/curl__cffi-Chrome_TLS-FF6C37?style=for-the-badge)
 ![Flask](https://img.shields.io/badge/Flask-waitress-000000?style=for-the-badge&logo=flask&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-148_passing-brightgreen?style=for-the-badge)
+![Tests](https://img.shields.io/badge/tests-172_passing-brightgreen?style=for-the-badge)
 
 <br/>
 
@@ -46,36 +46,81 @@
 ## Quick start
 
 ```bash
+curl -fsSL https://<your-bucket>/install.sh | bash
+
+deepbridge setup      # enter your DeepSeek web login (once)
+deepbridge start      # run the proxy and point Claude Code at it
+```
+
+Restart Claude Code and it's talking to DeepSeek. That's it.
+
+```bash
+deepbridge status                # what's running, and which provider Claude Code uses
+deepbridge logs -f               # follow the proxy log
+deepbridge start --headless      # no browser window (after the first login)
+deepbridge start --foreground    # stay attached, logs on this terminal
+deepbridge off                   # put Claude Code back on the real Anthropic API
+deepbridge stop
+deepbridge doctor                # diagnose a broken install
+```
+
+`start` daemonises and hands your shell back (~8s), and only reports success once the
+DeepSeek session is actually logged in — a proxy that is listening but unauthenticated would
+accept a request and fail it. If the port is busy it takes the next free one and wires Claude
+Code to that port.
+
+<details>
+<summary><b>From a git checkout instead</b></summary>
+
+```bash
 git clone <this-repo> && cd deepbridge
-
 ./scripts/setup.sh            # creates .venv, installs deps, fetches Chromium
-source .venv/bin/activate
-
-cp .env.example .env          # add your DeepSeek web login (DEEPSEEK_EMAIL / PASSWORD)
-
-PYTHONPATH=. python scripts/proxy_server.py     # → http://localhost:5051
+./bin/deepbridge setup
+./bin/deepbridge start
 ```
 
-> **Moved or renamed the project directory?** Run `./scripts/setup.sh --force`.
-> A Python venv hardcodes absolute paths, so it cannot be relocated — a moved venv fails
-> with `bad interpreter: /old/path/.venv/bin/python3`. Rebuilding is the fix; nothing is
-> lost, because the logged-in browser profile lives in `data/` and Chromium is cached
-> outside the project (so you do **not** need to log in again).
+**Moved or renamed the directory?** Run `./scripts/setup.sh --force`. A Python venv hardcodes
+absolute paths, so it cannot be relocated — a moved venv fails with
+`bad interpreter: /old/path/.venv/bin/python3`. Rebuilding is the fix, and nothing is lost:
+the logged-in browser profile lives in `data/` and Chromium is cached outside the project, so
+you do **not** need to log in again.
+</details>
+
+<details>
+<summary><b>Publishing your own build to S3</b></summary>
 
 ```bash
-curl -s localhost:5051/health
-# {"status":"ok","client_ready":true,"pow_pool_ready":3,"tracked_conversations":0}
+./scripts/release.sh 1.0.0        # builds dist/deepbridge-1.0.0.tar.gz + .sha256
+
+aws s3 cp dist/deepbridge-1.0.0.tar.gz        s3://$BUCKET/ --acl public-read
+aws s3 cp dist/deepbridge-1.0.0.tar.gz.sha256 s3://$BUCKET/ --acl public-read
+aws s3 cp install.sh                          s3://$BUCKET/ --acl public-read
+printf '1.0.0' | aws s3 cp - s3://$BUCKET/VERSION --acl public-read
 ```
 
-**opencode** → point a provider at base URL `http://localhost:5051/v1` (any dummy key).
+The tarball is source only — it excludes `.venv` (not relocatable), `data/` (your browser
+profile and sessions) and `.env` (your credentials); `release.sh` fails the build if any of
+those would ship. `install.sh` verifies the checksum, builds a private venv in
+`~/.deepbridge`, fetches Chromium, and symlinks `deepbridge` into `~/.local/bin`.
 
-**Claude Code** →
+Re-running the installer **upgrades in place**, carrying `.env` and `data/` across, so users
+never re-enter credentials or log in again. `deepbridge uninstall` removes it (and restores
+Claude Code); `--purge` also deletes saved credentials and sessions.
+</details>
 
-```bash
-python scripts/switch_provider.py deepseek   # switch to DeepSeek  (restart Claude Code)
-python scripts/switch_provider.py claude      # switch back
-python scripts/switch_provider.py status      # show active provider
-```
+`deepbridge start` wires Claude Code for you by editing `env.ANTHROPIC_BASE_URL` in
+`~/.claude/settings.json` — atomically, with a timestamped backup, and saving whatever was
+there before so `deepbridge off` restores it exactly (including an existing auth proxy).
+
+Two safety behaviours worth knowing:
+
+- It **health-checks the proxy first**, so Claude Code is never pointed at a dead endpoint.
+- Run from *inside* a Claude Code session, wiring is **skipped** — repointing the base URL
+  would switch the provider for the session running the command, mid-conversation. Do it from
+  a normal terminal (or set `DEEPBRIDGE_ALLOW_SELF_WIRE=1` if you really mean it).
+
+Other clients can point at `http://localhost:5051/v1` directly (any dummy key) — the
+OpenAI-compatible endpoint is still served.
 
 ---
 
@@ -172,13 +217,22 @@ built over a temp store with a fake DeepSeek client (which is how the tests run 
 browser, no monkey-patching).
 
 ```
+install.sh             # curl-pipeable installer (downloads, builds venv, links binary)
+bin/deepbridge         # the CLI entrypoint (resolves its install dir via symlinks)
+
 scripts/
   setup.sh             # create/rebuild .venv reproducibly (a venv cannot be moved)
-  proxy_server.py      # entrypoint only: build service + app, warm up, serve (110 lines)
-  sessions.py          # CLI: inspect / export / forget session mappings
-  switch_provider.py   # toggle Claude Code between Claude and DeepBridge
+  release.sh           # build the release tarball + checksum for S3
+  uninstall.sh         # remove, restoring Claude Code; keeps state unless --purge
+  proxy_server.py      # proxy entrypoint: build service + app, warm up, serve (110 lines)
+  sessions.py          # inspect / export / forget session mappings
+  switch_provider.py   # the ~/.claude/settings.json wiring (used by `deepbridge on/off`)
 
 src/deepbridge/
+  cli/
+    main.py            # subcommands: setup/start/stop/status/logs/on/off/doctor/...
+    daemon.py          # process discovery (not a pid file), readiness, port selection
+    config.py          # .env read/write, 0600 perms, placeholder detection
   service.py           # ProxyService: tracker, lazy DeepSeek client, metrics, health
   app.py               # create_app(service) → Flask; error handlers; /v1/v1 collapse
   api/
@@ -218,7 +272,7 @@ src/anti_detection/    # fingerprint spoofing + Chrome-shaped headers
 config/settings.py     # login, server, resume TTL, timeouts (from .env)
 tests/
   helpers.py           # build a real service + app around a scripted fake client
-  ...                  # 148 offline tests
+  ...                  # 172 offline tests
 ```
 
 ---
