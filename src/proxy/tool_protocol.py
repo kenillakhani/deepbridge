@@ -74,6 +74,19 @@ _GUIDELINES = """\
    summarizing what you did. A plain text reply with no tool call ends your turn.
 """
 
+# Appended only when DeepSeek's own web search ran for this turn.
+_SEARCH_ACTIVE = """\
+
+# Web results are already available
+Live web search results for this request are already in your context. Answer from them
+directly.
+
+Do NOT call WebSearch or WebFetch for this request — the search has already happened, and
+calling it would repeat work you can already see. Cite the URLs from the results you were
+given. Other tools are unaffected: if the task also needs to read or edit a file, call that
+tool as normal.
+"""
+
 
 def _describe_params(schema: Dict[str, Any]) -> List[str]:
     """Render a JSON-Schema parameter object into human-readable lines."""
@@ -193,12 +206,18 @@ def _render_secondary(name: str, fn: Dict[str, Any]) -> str:
     return line
 
 
-def build_tool_system_prompt(tools: List[Dict[str, Any]]) -> str:
+def build_tool_system_prompt(tools: List[Dict[str, Any]],
+                             search_active: bool = False) -> str:
     """
     Build the XML tool-teaching system prompt from OpenAI-format tool defs.
 
     Tools are rendered in two tiers (see _PRIMARY_TOOLS). Every tool the client sent is
     listed and callable; the tiering only controls how much prompt budget each one gets.
+
+    `search_active` means DeepSeek's own web search is running for this turn, so the model
+    already has live results in front of it. Without being told, it still sees WebSearch in
+    the catalog and calls it — which sends the client off to search for something already
+    answered, costing a round trip and often contradicting the results it just read.
     """
     if not tools:
         return ""
@@ -235,6 +254,8 @@ def build_tool_system_prompt(tools: List[Dict[str, Any]]) -> str:
         blocks.append("")
 
     blocks.append(_GUIDELINES)
+    if search_active:
+        blocks.append(_SEARCH_ACTIVE)
     return "\n".join(blocks)
 
 

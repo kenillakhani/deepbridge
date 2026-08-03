@@ -47,7 +47,7 @@ def messages():
             try:
                 for ev in turn_core.run_turn_stream(
                     service, messages_internal, tools,
-                    conversation_id=conversation_id, model=model,
+                    conversation_id=conversation_id, model=model, request=data,
                 ):
                     yield ev
             except Exception as e:
@@ -62,7 +62,7 @@ def messages():
     try:
         text, calls = turn_core.run_turn(
             service, messages_internal, tools,
-            conversation_id=conversation_id, model=model,
+            conversation_id=conversation_id, model=model, request=data,
         )
     except Exception as e:
         logger.exception("run_turn failed (anthropic)")

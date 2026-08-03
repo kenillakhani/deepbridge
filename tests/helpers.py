@@ -25,12 +25,17 @@ class FakeClient:
     early-stop logic rather than a simplification of it.
     """
 
-    def __init__(self, replies=None, chunk_size: int = 7, message_id: int = 1):
+    def __init__(self, replies=None, chunk_size: int = 7, message_id: int = 1,
+                 search_results=None):
         self._replies = list(replies or [])
         self._chunk = chunk_size
         self._message_id = message_id
+        # Returned on every reply, standing in for DeepSeek's search_results side-channel.
+        self._search_results = list(search_results or [])
         self.prompts = []            # every prompt this client was asked to send
         self.sessions_created = 0
+        self.thinking_flags = []     # thinking_enabled per call, to assert effort wiring
+        self.search_flags = []       # search_enabled per call, to assert web wiring
 
     def _next_reply(self) -> str:
         return self._replies.pop(0) if self._replies else ""
@@ -41,16 +46,21 @@ class FakeClient:
 
     def chat(self, prompt, chat_session_id=None, parent_message_id=None, **kw):
         self.prompts.append(prompt)
+        self.thinking_flags.append(kw.get("thinking_enabled"))
+        self.search_flags.append(kw.get("search_enabled"))
         reply = self._next_reply()
         # DeepSeek returns message_id as an INTEGER; it must round-trip as parent_message_id
         # (a string 422s the real API), so the fake preserves that type.
         return ChatResponse(
             id="M1", message_id=self._message_id,
-            choices=[Choice(message=ChatMessage(role="assistant", content=reply))])
+            choices=[Choice(message=ChatMessage(role="assistant", content=reply))],
+            search_results=list(self._search_results))
 
     def chat_stream(self, prompt, chat_session_id=None, parent_message_id=None,
                     should_stop=None, **kw):
         self.prompts.append(prompt)
+        self.thinking_flags.append(kw.get("thinking_enabled"))
+        self.search_flags.append(kw.get("search_enabled"))
         reply = self._next_reply()
         sent = ""
         for i in range(0, len(reply), self._chunk):
@@ -61,7 +71,8 @@ class FakeClient:
                 break
         yield ("done", ChatResponse(
             id="M1", message_id=self._message_id,
-            choices=[Choice(message=ChatMessage(role="assistant", content=sent))]))
+            choices=[Choice(message=ChatMessage(role="assistant", content=sent))],
+            search_results=list(self._search_results)))
 
 
 def make_service(replies=None, client=None, tmpdir=None, **tracker_kwargs):

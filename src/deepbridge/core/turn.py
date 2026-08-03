@@ -31,7 +31,7 @@ from src.proxy.tool_protocol import (
     strip_thinking,
     visible_prefix,
 )
-from src.proxy import aux_requests
+from src.proxy import aux_requests, effort, websearch
 from src.deepbridge.core import recovery
 from src.deepbridge.core.attachments import upload_attachments
 
@@ -56,23 +56,48 @@ class TurnContext:
     model_type: str = "default"
     extra_headers: Dict[str, str] = field(default_factory=dict)
     messages: List[Dict[str, Any]] = field(default_factory=list)
+    # DeepThink on/off for this turn, derived from the client's reasoning effort.
+    thinking_enabled: bool = False
+    # DeepSeek's web search on/off, derived from the client's web tools + the turn's intent.
+    search_enabled: bool = False
 
     def chat_kwargs(self) -> Dict[str, Any]:
         """The keyword arguments common to every chat call for this turn."""
         return {
             "chat_session_id": self.session_id,
             "parent_message_id": self.parent_id,
-            "thinking_enabled": False,
-            "search_enabled": False,
+            "thinking_enabled": self.thinking_enabled,
+            "search_enabled": self.search_enabled,
             "ref_file_ids": self.ref_file_ids or None,
             "model_type": self.model_type,
             "extra_headers": self.extra_headers or None,
         }
 
+    def followup_kwargs(self) -> Dict[str, Any]:
+        """
+        Chat kwargs for a mid-turn re-prompt on the session already in flight.
 
-def prepare_turn(service, messages, tools, conversation_id=None, model="") -> Tuple[str, Any]:
+        Session and parent are passed by the caller (the parent advances during the turn),
+        and attachments must not be re-uploaded — but the reasoning setting has to match the
+        main call, or the recovery prompt would run at a different effort than the turn it
+        is recovering.
+
+        Search stays OFF regardless of the turn's setting: this prompt asks the model to
+        emit the tool call it just described, which is a formatting correction. Re-running a
+        web search for it would add seconds of latency and pull fresh results into a message
+        that should only restate a decision the model already made.
+        """
+        return {"thinking_enabled": self.thinking_enabled, "search_enabled": False}
+
+
+def prepare_turn(service, messages, tools, conversation_id=None, model="",
+                 request=None) -> Tuple[str, Any]:
     """
     Shared setup for both turn paths.
+
+    `request` is the raw client request body, used only to read the reasoning-effort level
+    (see src/proxy/effort.py). It is optional so callers that have no wire body — the tests
+    and the buffered path's internal callers — keep working and fall back to the default.
 
     Returns ("aux", text) when the request was a Claude Code housekeeping call answered
     locally, otherwise ("go", TurnContext).
@@ -101,7 +126,14 @@ def prepare_turn(service, messages, tools, conversation_id=None, model="") -> Tu
         if len(tools) != len(original):
             logger.info(summarize_filter(original, tools))
 
-    system_prompt = build_tool_system_prompt(tools) if tools else ""
+    # Decided before the system prompt is built, because the prompt must tell the model not
+    # to call WebSearch when DeepSeek is already searching. Attachments can still veto this
+    # below — they aren't known until the upload runs, and a veto only ever turns search OFF,
+    # which at worst leaves an unnecessary "results are available" note in the prompt.
+    web = websearch.plan(messages, tools)
+
+    system_prompt = (build_tool_system_prompt(tools, search_active=web["search"])
+                     if tools else "")
     plan = service.tracker.plan_turn(messages, system_prompt,
                                      conversation_id=conversation_id)
 
@@ -121,16 +153,53 @@ def prepare_turn(service, messages, tools, conversation_id=None, model="") -> Tu
 
     ref_file_ids, model_type, extra_headers = upload_attachments(client, plan.new_turns)
 
+    reasoning = effort.plan(request or {})
+    logger.info("reasoning effort=%s (%s) thinking=%s",
+                reasoning["level"],
+                "client" if reasoning["from_client"] else "default",
+                reasoning["thinking"])
+
+    # Attachments veto search: DeepSeek rejects file refs when search is on, so a turn
+    # carrying an image or PDF must not enable it — answering without the web beats silently
+    # dropping the user's file. Applied here because the upload above is what reveals them.
+    if web["search"] and ref_file_ids:
+        web = {"search": False, "reason": "attachments present (DeepSeek rejects both)"}
+    logger.info("web search=%s (%s)", web["search"], web["reason"])
+
     service.count("deepseek_turns")
     service.count("new_deepseek_sessions" if plan.is_new_session
                   else "resumed_deepseek_sessions")
+    service.count("thinking_turns" if reasoning["thinking"] else "nonthinking_turns")
+    if web["search"]:
+        service.count("web_search_turns")
 
     return "go", TurnContext(
         client=client, tools=tools, plan=plan, prompt=prompt,
         session_id=session_id, parent_id=parent_id,
         ref_file_ids=ref_file_ids, model_type=model_type,
         extra_headers=extra_headers, messages=messages,
+        thinking_enabled=reasoning["thinking"],
+        search_enabled=web["search"],
     )
+
+
+def _committed_session(ctx: "TurnContext") -> str:
+    """
+    The DeepSeek session this turn actually ran on.
+
+    Normally `ctx.session_id`. But when DeepSeek rejects our parent_message_id as stale, the
+    client transparently reruns the turn on a session it just created — and committing the
+    rejected id instead would chain every later turn onto the same dead reference, so the
+    conversation would keep failing AND lose its server-side context. Read the client's
+    reroute so the mapping follows the turn.
+    """
+    rerouted_from = getattr(ctx.client, "rerouted_from", None)
+    rerouted = rerouted_from(ctx.session_id) if callable(rerouted_from) else None
+    if rerouted and rerouted != ctx.session_id:
+        logger.info("session rerouted %s -> %s; committing the new one",
+                    ctx.session_id, rerouted)
+        return rerouted
+    return ctx.session_id
 
 
 class _Emitter:
@@ -175,7 +244,7 @@ class _Emitter:
 
 
 def run_turn_stream(service, messages, tools, conversation_id=None,
-                    model="") -> Iterator[Tuple[str, Any]]:
+                    model="", request=None) -> Iterator[Tuple[str, Any]]:
     """
     Stream one turn, yielding (TEXT, delta) / (CALLS, calls) / (END, full_text).
 
@@ -184,7 +253,7 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
     parent_message_id learned during the turn must not be lost — otherwise the next turn
     cannot chain onto the cached server-side context and silently starts over.
     """
-    kind, payload = prepare_turn(service, messages, tools, conversation_id, model)
+    kind, payload = prepare_turn(service, messages, tools, conversation_id, model, request)
     if kind == "aux":
         yield (END, payload)
         return
@@ -197,6 +266,7 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
     calls: List[ToolCall] = []
     parent = ctx.parent_id
     found: Dict[str, Any] = {"calls": []}
+    sources: List[Dict[str, Any]] = []
 
     def should_stop(text_so_far: str) -> bool:
         """Stop reading upstream as soon as a complete tool call exists."""
@@ -226,6 +296,8 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
                     refusal = val.choices[0].message.content or ""
                 elif val.message_id:
                     parent = val.message_id
+                if getattr(val, "search_results", None):
+                    sources = val.search_results
 
         if refusal:
             logger.warning("DeepSeek refused the request: %s", refusal[:120])
@@ -270,7 +342,7 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
             follow_raw = ""
             for ev, val in client.chat_stream(
                 recovery.REPROMPT, chat_session_id=ctx.session_id,
-                parent_message_id=parent, thinking_enabled=False, search_enabled=False,
+                parent_message_id=parent, **ctx.followup_kwargs(),
                 should_stop=lambda t: bool(parse_tool_calls(t, tools)),
             ):
                 if ev == "delta":
@@ -290,10 +362,17 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
         service.debug.dump_turn(ctx.messages, tools, ctx.plan, ctx.prompt, raw, calls)
 
         if calls:
+            # No citations on a tool call: the turn's visible output is the call itself, and
+            # appending a source list would be dead text the user never asked for.
             yield (CALLS, calls)
             return
 
         full_visible = strip_thinking(raw).strip()
+        # DeepSeek grounds a searched answer in these results but never links them, so the
+        # user would otherwise get web-derived claims with nothing to verify.
+        citations = websearch.format_citations(sources) if ctx.search_enabled else ""
+        if citations and full_visible:
+            full_visible += "\n" + citations
         tail = emitter.remaining(full_visible)
         if tail:
             yield (TEXT, tail)
@@ -302,19 +381,19 @@ def run_turn_stream(service, messages, tools, conversation_id=None,
         # Runs on normal completion AND on client disconnect, so a partially completed turn
         # still records the DeepSeek session and parent it reached.
         try:
-            service.tracker.commit(ctx.plan, ctx.session_id, parent)
+            service.tracker.commit(ctx.plan, _committed_session(ctx), parent)
         except Exception as e:
             logger.warning("commit failed: %s", e)
 
 
 def run_turn(service, messages, tools, conversation_id=None,
-             model="") -> Tuple[str, List[ToolCall]]:
+             model="", request=None) -> Tuple[str, List[ToolCall]]:
     """
     Buffered variant: returns (text, calls) where exactly one is meaningful.
 
     Retained for non-streaming requests. Claude Code streams, so this is the secondary path.
     """
-    kind, payload = prepare_turn(service, messages, tools, conversation_id, model)
+    kind, payload = prepare_turn(service, messages, tools, conversation_id, model, request)
     if kind == "aux":
         return payload, []
 
@@ -327,7 +406,7 @@ def run_turn(service, messages, tools, conversation_id=None,
     parent = resp.message_id if resp.id != "error" else None
     if resp.id == "error":
         # A stated refusal (rate limit, upstream error): report it and do not chain onto it.
-        service.tracker.commit(ctx.plan, ctx.session_id, parent)
+        service.tracker.commit(ctx.plan, _committed_session(ctx), parent)
         service.count("deepseek_refusals")
         return raw, []
     calls = parse_tool_calls(raw, tools) if tools else []
@@ -336,7 +415,7 @@ def run_turn(service, messages, tools, conversation_id=None,
         logger.info("no tool call but intent narrated — re-prompting")
         followup = client.chat(
             recovery.REPROMPT, chat_session_id=ctx.session_id,
-            parent_message_id=parent, thinking_enabled=False, search_enabled=False,
+            parent_message_id=parent, **ctx.followup_kwargs(),
         )
         raw2 = followup.choices[0].message.content or ""
         calls2 = parse_tool_calls(raw2, tools)
@@ -346,9 +425,15 @@ def run_turn(service, messages, tools, conversation_id=None,
             raw = raw2 or raw
         parent = followup.message_id or parent
 
-    service.tracker.commit(ctx.plan, ctx.session_id, parent)
+    service.tracker.commit(ctx.plan, _committed_session(ctx), parent)
     service.debug.dump_turn(ctx.messages, tools, ctx.plan, ctx.prompt, raw, calls)
 
     if calls:
         return "", calls
-    return strip_thinking(raw).strip(), []
+
+    text = strip_thinking(raw).strip()
+    citations = (websearch.format_citations(getattr(resp, "search_results", None))
+                 if ctx.search_enabled else "")
+    if citations and text:
+        text += "\n" + citations
+    return text, []
