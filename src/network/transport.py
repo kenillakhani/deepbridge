@@ -22,6 +22,7 @@ a small JSON body (content-type application/json) whereas success is an SSE stre
 chunk is enough to decide, and the peeked chunk is handed back so nothing is lost.
 """
 import logging
+import os
 import queue
 import threading
 from typing import Dict, Optional
@@ -30,6 +31,12 @@ from src.network.browser_session import BrowserSession, BROWSER_START_TIMEOUT
 from src.network.pow_pool import PoWPool
 
 logger = logging.getLogger(__name__)
+
+# How long the RECOVERY probe waits for the browser thread to answer before concluding the
+# session is dead. Deliberately far longer than /health's 2s: a false negative here destroys
+# a working browser and drops in-flight work, whereas waiting a few extra seconds costs only
+# that. The browser thread can legitimately be busy for this long mid-solve or mid-upload.
+RECOVERY_PROBE_TIMEOUT = float(os.getenv("RECOVERY_PROBE_TIMEOUT", "30"))
 
 
 def _json_error_code(chunk: bytes) -> Optional[int]:
@@ -63,9 +70,17 @@ class PersistentSession:
         self.tls_session = create_tls_session(impersonate)
         self.impersonate = impersonate
         self.proxy = proxy
+        self._headless = headless
         self.browser_session = BrowserSession(headless=headless)
         self._worker_ready = threading.Event()
         self._work_q = queue.Queue()
+        # Serializes browser RELAUNCH (see ensure_alive). Distinct from _chat_lock: a
+        # relaunch must exclude other relaunches, but it must NOT be blocked behind an
+        # in-flight chat request that is itself failing on the dead browser.
+        self._restart_lock = threading.Lock()
+        # Latched by close(); stops a late request from relaunching a browser during
+        # shutdown (see close()).
+        self._closed = False
         # Set when the browser thread fails to start, so callers get a clear error instead
         # of blocking forever waiting for a session that will never exist.
         self._start_error: Optional[BaseException] = None
@@ -93,6 +108,120 @@ class PersistentSession:
             solve_fn=lambda: self._run(self.browser_session.solve_pow),
             lock=self._chat_lock,
         )
+
+    def ensure_alive(self) -> bool:
+        """
+        Guarantee a usable browser page, relaunching Chromium if the old one is gone.
+
+        The browser is a child process we do not supervise: it can exit for reasons entirely
+        outside this code (a graceful shutdown triggered by the driver connection dropping,
+        an external `pkill`, a user closing the window). Before this existed, the proxy kept
+        serving with a dead page and every request failed with `TargetClosedError` FOREVER —
+        the HTTP server was healthy, so nothing restarted it, and only a human noticed.
+
+        Recovery, not diagnosis, is the point: whatever killed the browser, a fresh one
+        restores service. The persistent profile means the relaunch reuses the existing login,
+        so it costs a few seconds rather than a re-authentication.
+
+        Returns True if the session is usable on return. Serialized by `_restart_lock` so
+        concurrent requests trigger ONE relaunch, not one per caller.
+        """
+        if self._closed:
+            return False
+        if self.page_is_alive(timeout=RECOVERY_PROBE_TIMEOUT):
+            return True
+        with self._restart_lock:
+            # Re-check inside the lock: while we waited, another caller may have already
+            # rebuilt the session, and relaunching again would kill the browser it just made.
+            # `_closed` is re-read here too — shutdown may have latched it while we waited.
+            if self._closed:
+                return False
+            if self.page_is_alive(timeout=RECOVERY_PROBE_TIMEOUT):
+                return True
+            logger.warning("browser page is dead — relaunching Chromium")
+            try:
+                self._restart_browser()
+            except Exception as e:
+                logger.error("browser relaunch failed: %s", e)
+                self._start_error = e
+                return False
+            self._start_error = None
+            logger.info("browser session recovered")
+            return True
+
+    def _restart_browser(self):
+        """
+        Tear down the dead session and stand up a new one on a NEW worker thread.
+
+        A new thread is required, not an optimization: Playwright objects are bound to the
+        thread that created them, and the old worker is either dead or wedged on a driver
+        connection that no longer answers. Reusing it would rebuild the browser onto a thread
+        that cannot drive it.
+        """
+        # Stop the refiller first so it cannot solve against the session being replaced.
+        try:
+            self._pow_pool.stop()
+        except Exception:
+            pass
+
+        # Best-effort teardown of the old session. It is already broken, so failure here is
+        # expected and must not prevent the relaunch — but skipping it would leak the
+        # Chromium process and its lock on the shared profile.
+        old_worker, old_q = self._worker, self._work_q
+        try:
+            old_q.put((self.browser_session.stop, (), {}, queue.Queue(maxsize=1)))
+            old_q.put((None, (), {}, queue.Queue(maxsize=1)))
+            old_worker.join(timeout=10.0)
+        except Exception as e:
+            logger.debug("old browser teardown failed (expected if wedged): %s", e)
+        if old_worker.is_alive():
+            # A wedged Playwright thread cannot be killed from Python. It is a daemon, so it
+            # dies with the process; the orphaned Chromium is reaped below.
+            logger.warning("old browser thread did not exit — abandoning it")
+        self._kill_orphaned_browser()
+
+        # Fresh state: a new session object, queue, thread and readiness event.
+        #
+        # _start_error is cleared FIRST. It is sticky by design — `_run` refuses to submit
+        # work while it is set — so a relaunch that inherited the previous attempt's error
+        # would fail permanently: the new worker starts fine, but every call still reports
+        # the OLD failure and each retry re-raises it. One bad login would then be
+        # unrecoverable without a process restart, which is the very thing this fixes.
+        self._start_error = None
+        self.browser_session = BrowserSession(headless=self._headless)
+        self._work_q = queue.Queue()
+        self._worker_ready = threading.Event()
+        self._worker = threading.Thread(target=self._browser_worker, daemon=True)
+        self._worker.start()
+        if not self._worker_ready.wait(timeout=BROWSER_START_TIMEOUT):
+            raise TimeoutError(
+                f"browser did not come back within {BROWSER_START_TIMEOUT}s")
+        if self._start_error is not None:
+            raise RuntimeError(str(self._start_error))
+        self._sync_cookies()
+        self._pow_pool = PoWPool(
+            solve_fn=lambda: self._run(self.browser_session.solve_pow),
+            lock=self._chat_lock,
+        )
+
+    def _kill_orphaned_browser(self):
+        """
+        Kill any Chromium still holding our persistent profile.
+
+        If the old Playwright thread wedged, `stop()` never ran and its Chromium survives,
+        still holding the profile's singleton lock. Launching a second browser on a locked
+        profile is what turns one dead session into a cascade, so the orphan is reaped by the
+        `--user-data-dir` that identifies it as ours — never by process name, which would hit
+        the user's own Chrome.
+        """
+        import subprocess
+        from src.browser.launcher import PROFILE_DIR
+
+        try:
+            subprocess.run(["pkill", "-f", f"--user-data-dir={PROFILE_DIR}"],
+                           capture_output=True, timeout=10)
+        except Exception as e:
+            logger.debug("orphan reap skipped: %s", e)
 
     def _browser_worker(self):
         """
@@ -162,6 +291,12 @@ class PersistentSession:
         thread is precisely the condition a readiness check exists to surface. A timeout is
         therefore reported as NOT alive: a session that cannot answer in two seconds cannot
         serve a request either.
+
+        That default suits /health, which must never block. Recovery passes a LONGER timeout
+        (see ensure_alive): there, a probe that times out merely because the browser thread
+        was busy would tear down a perfectly healthy browser — turning a slow moment into a
+        real outage. The two callers want opposite things from an unanswered probe, so the
+        deadline is the caller's to choose.
         """
         if self._start_error is not None:
             return False
@@ -173,6 +308,14 @@ class PersistentSession:
             return False
 
     def create_session(self) -> str:
+        """
+        Open a new DeepSeek chat session, recovering the browser first if it died.
+
+        This is the entry point for every new conversation and the first thing that touched
+        the browser after it died — so it is where a dead session surfaced as
+        `TargetClosedError`. Healing here turns a permanent outage into one slow request.
+        """
+        self.ensure_alive()
         return self._run(self.browser_session.create_session)
 
     def upload_image(self, b64_data: str, media_type: str = "image/png",
@@ -279,6 +422,10 @@ class PersistentSession:
 
     def _prepare_chat_headers(self, kwargs):
         """Acquire auth + a PoW token and build the request headers for a chat call."""
+        # Every chat needs the browser (PoW solve, and the auth token it holds), so a dead
+        # page must be recovered here too — not just on create_session. A resumed
+        # conversation skips create_session entirely and would otherwise still fail.
+        self.ensure_alive()
         auth = self.browser_session.get_auth_token()
         pow_resp = self._pow_pool.take()
         if pow_resp:
@@ -386,6 +533,13 @@ class PersistentSession:
         holding the shared profile lock. The teardown is therefore submitted as normal work
         to the browser thread, then the sentinel stops its loop.
         """
+        # Claim the restart lock and latch _closed BEFORE tearing anything down. Without
+        # this, a request arriving mid-shutdown sees a dying page, calls ensure_alive(), and
+        # launches a browser we then never close — a resurrected Chromium outliving the
+        # process that owned it.
+        with self._restart_lock:
+            self._closed = True
+
         try:
             self._pow_pool.stop()
         except Exception:
