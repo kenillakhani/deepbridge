@@ -91,13 +91,25 @@ echo "  Ensuring Chromium is installed for Playwright ..."
 
 echo
 echo "  Verifying ..."
-"$VENV/bin/python" - <<'PYEOF'
-import importlib, sys
+DEV_EXPECTED=0
+[[ -f "$ROOT/requirements-dev.txt" ]] && DEV_EXPECTED=1
+DEV_EXPECTED=$DEV_EXPECTED "$VENV/bin/python" - <<'PYEOF'
+import importlib, os, sys
+
+# Runtime dependencies: required in every install.
+required = [("curl_cffi", "curl_cffi"), ("playwright", "playwright"),
+            ("flask", "flask"), ("waitress", "waitress"),
+            ("pydantic", "pydantic"), ("dotenv", "python-dotenv"),
+            ("requests", "requests")]
+
+# Dev dependencies are checked ONLY in a checkout. A released tarball ships no
+# requirements-dev.txt, so demanding pytest there failed the install for every user —
+# the verifier has to assert what was actually asked for, not a fixed list.
+if os.environ.get("DEV_EXPECTED") == "1":
+    required += [("pytest", "pytest"), ("pyflakes", "pyflakes")]
+
 missing = []
-for mod, label in [("curl_cffi", "curl_cffi"), ("playwright", "playwright"),
-                   ("flask", "flask"), ("waitress", "waitress"),
-                   ("pydantic", "pydantic"), ("dotenv", "python-dotenv"),
-                   ("requests", "requests"), ("pytest", "pytest")]:
+for mod, label in required:
     try:
         importlib.import_module(mod)
     except ImportError:

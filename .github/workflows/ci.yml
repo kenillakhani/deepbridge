@@ -150,6 +150,21 @@ jobs:
           echo "$out" | grep -q "deps       installed" \
             || { echo "::error::doctor did not confirm the dependencies"; exit 1; }
 
+      - name: A user install must not contain the dev tools
+        # requirements.txt ships and setup.sh installs it on every user's machine, so pytest
+        # and pyflakes belong in requirements-dev.txt — which the tarball must not carry.
+        # Asserted here because the failure is invisible otherwise: the install succeeds, it
+        # just quietly puts a test runner and a linter in a runtime environment.
+        run: |
+          set -e
+          [ ! -e /tmp/dbhome/.deepbridge/requirements-dev.txt ] \
+            || { echo "::error::requirements-dev.txt was shipped to the install"; exit 1; }
+          for pkg in pytest pyflakes; do
+            /tmp/dbhome/.deepbridge/.venv/bin/pip show "$pkg" >/dev/null 2>&1 \
+              && { echo "::error::$pkg installed in a user venv"; exit 1; }
+          done
+          echo "user install is runtime-only"
+
       - name: The installed CLI must ignore a local src/ tree
         # `python -m` prepends the current directory to sys.path, ahead of PYTHONPATH, so
         # running the installed CLI from a directory containing src/deepbridge/ silently ran
