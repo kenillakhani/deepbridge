@@ -1,7 +1,6 @@
 """Unit tests for the prompt-based tool-calling protocol — pure logic, no network."""
 import sys
 import os
-import json
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

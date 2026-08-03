@@ -14,7 +14,6 @@ only calls real tools, and every tool we emit IS a real tool, so a filtered call
 the only risk is dropping a tool the task needs, which we mitigate by keeping cores always
 and by keying MCP inclusion on explicit mention.
 """
-import re
 from typing import Any, Dict, List
 
 Tool = Dict[str, Any]

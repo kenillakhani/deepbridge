@@ -6,7 +6,6 @@ a RUNNING proxy, while everything in config/settings.py is frozen at import. Rep
 "applied" for the second kind would be a lie the user only discovers when the behaviour never
 changes, so the two paths are asserted separately.
 """
-import json
 import os
 import sys
 import tempfile

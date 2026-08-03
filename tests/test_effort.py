@@ -16,7 +16,7 @@ import pytest
 
 from src.deepbridge.core import turn as turn_core
 from src.proxy import effort
-from tests.helpers import FakeClient, make_service
+from tests.helpers import make_service
 
 TOOLS = [
     {"type": "function", "function": {

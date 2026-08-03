@@ -6,8 +6,7 @@ import json
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.proxy import anthropic_api
-from src.api.models import ChatResponse, Choice, ChatMessage
-from tests.helpers import FakeClient, make_app, sse_text, sse_tool_uses
+from tests.helpers import make_app, sse_text, sse_tool_uses
 
 
 

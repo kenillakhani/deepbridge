@@ -519,7 +519,7 @@ def _running_inside_claude_code() -> bool:
 def _wire_claude(port: int, quiet: bool = True) -> None:
     if _running_inside_claude_code() and not os.getenv("DEEPBRIDGE_ALLOW_SELF_WIRE"):
         warn("skipped wiring: this command is running INSIDE Claude Code")
-        info(f"      repointing it now would switch this session's provider mid-conversation.")
+        info("      repointing it now would switch this session's provider mid-conversation.")
         info(f"      when ready, run from a normal terminal:  deepbridge on --port {port}")
         return
     r = _claude_settings_cmd(["deepseek"],

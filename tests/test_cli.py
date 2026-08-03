@@ -357,7 +357,7 @@ def test_backups_are_capped_and_do_not_grow_without_limit():
              os.environ.get("DEEPBRIDGE_KEEP_BACKUPS"))
     try:
         os.environ["DEEPBRIDGE_KEEP_BACKUPS"] = "3"
-        settings = _switch_env(tmp)
+        _switch_env(tmp)
         sp = _reload_switch()
 
         for i in range(9):

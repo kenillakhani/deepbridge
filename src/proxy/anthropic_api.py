@@ -23,7 +23,6 @@ Anthropic request shape (relevant parts):
   }
 """
 import json
-import time
 import uuid
 from typing import Any, Dict, List, Tuple
 
