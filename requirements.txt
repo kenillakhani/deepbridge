@@ -11,6 +11,10 @@ requests>=2.31,<3.0
 flask>=3.0,<4.0
 waitress>=3.0,<4.0
 pytest>=7.4
+# Linting. pyflakes only — it reports what is wrong (undefined names, unused imports),
+# never style, so it cannot fail a build over formatting. CI runs the same command:
+#   python -m pyflakes src/ config/ tests/ scripts/
+pyflakes>=3.2,<4.0
 
 # NB: playwright-stealth was listed here but is not installed and not imported
 # anywhere — the fingerprint spoofing is hand-rolled in src/anti_detection/.

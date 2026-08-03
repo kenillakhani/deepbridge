@@ -30,11 +30,17 @@ offline. If you want to run the real thing:
 ```bash
 PYTHONPATH=. python -m pytest tests/ -q                    # everything passes
 for f in tests/test_*.py; do PYTHONPATH=. python -m pytest "$f" -q; done   # each file alone
+python -m pyflakes src/ config/ tests/ scripts/             # must print nothing
 shellcheck --severity=warning install.sh scripts/*.sh bin/deepbridge
 ```
 
 The per-file run matters: the suite can pass as a whole while an individual file silently
-depends on another having run first. CI enforces both.
+depends on another having run first. CI enforces all four.
+
+`pyflakes` is the only Python linter here, deliberately: it reports what is *wrong* —
+undefined names, unused imports, shadowed definitions — and has no style opinions, so it
+cannot reject a PR over formatting. A finding is a defect, not a preference. It is pinned in
+`requirements.txt` so your run and CI's agree.
 
 ## What makes a good PR here
 
@@ -83,8 +89,8 @@ Two workflows, different triggers:
 
 | | Trigger | Does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | every push to `main`, every PR | tests on macOS + Linux × Python 3.10/3.13, each test file also standalone, shellcheck, and a real install from a freshly built tarball |
-| [`deploy.yml`](.github/workflows/deploy.yml) | a `v*` tag | tests → build → verify no secrets → GitHub Release → mirror to the download host → verify the public URL |
+| [`ci.yml`](.github/workflows/ci.yml) | every push to `main`, every PR | tests on macOS + Linux × Python 3.10/3.13, each test file also standalone, pyflakes, shellcheck, and a real install from a freshly built tarball that must then run `config` and the launcher |
+| [`deploy.yml`](.github/workflows/deploy.yml) | a `v*` tag | validate the tag (semver, on `main`) → tests → build → verify no secrets → GitHub Release → mirror to the download host → verify the public URL |
 
 CI runs on PRs from forks (no secrets, no write access). Deploy runs only on a tag, which
 requires write access to this repository — that is why they are separate files.

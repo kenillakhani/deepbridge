@@ -53,6 +53,32 @@ jobs:
           done
           echo "all test files pass standalone"
 
+  pyflakes:
+    # Its own job, not a step on `test`: this is platform- and version-independent, so running
+    # it once is enough — four matrix copies would report the same findings four times.
+    #
+    # pyflakes rather than a full linter on purpose. It reports only things that are wrong
+    # (undefined names, unused imports, shadowed definitions) and has no style opinions, so it
+    # cannot fail a PR over formatting. That keeps the gate honest: a finding here is a defect,
+    # not a preference.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Lint the Python
+        # Installs only pyflakes, not all of requirements.txt: linting needs no browser,
+        # no Flask, no curl_cffi. The pin lives in requirements.txt so a contributor running
+        # it locally gets the same version — an unpinned linter can fail a green branch when
+        # a new release adds a check.
+        run: |
+          python -m pip install --upgrade pip
+          pip install "$(grep -E '^pyflakes' requirements.txt)"
+          python -m pyflakes src/ config/ tests/ scripts/
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:
