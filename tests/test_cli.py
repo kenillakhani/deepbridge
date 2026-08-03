@@ -260,16 +260,23 @@ def test_claude_provider_reports_deepseek_for_a_local_url():
 
 def test_parser_exposes_every_documented_subcommand():
     parser = cli.build_parser()
-    for cmd in ("setup", "start", "stop", "restart", "status", "logs",
-                "on", "off", "sessions", "doctor", "update", "uninstall", "version"):
+    for cmd in ("setup", "start", "stop", "restart", "status", "logs", "claude", "config",
+                "help", "on", "off", "sessions", "doctor", "update", "uninstall", "version"):
         args = parser.parse_args([cmd])
         assert hasattr(args, "fn"), f"{cmd} has no handler"
 
 
-def test_start_defaults_to_daemon_with_wiring():
+def test_start_does_not_touch_global_config_by_default():
+    """
+    `start` must NOT rewrite ~/.claude/settings.json.
+
+    Wiring globally switches every Claude Code session, which makes running one task on
+    DeepSeek and another on Anthropic impossible. Per-session routing (`deepbridge`) replaced
+    it, so wiring is opt-in.
+    """
     args = cli.build_parser().parse_args(["start"])
     assert args.foreground is False, "start must daemonise by default"
-    assert args.wire is True
+    assert args.wire is False, "start must leave the user's Claude Code config alone"
     assert args.headless is None, "headless should be unset so .env/default decides"
 
 
@@ -278,6 +285,8 @@ def test_start_flags_parse():
     assert p.parse_args(["start", "--foreground"]).foreground is True
     assert p.parse_args(["start", "--headless"]).headless is True
     assert p.parse_args(["start", "--headful"]).headless is False
+    assert p.parse_args(["start", "--wire"]).wire is True
+    # Kept as a no-op alias so existing scripts keep working now that it is the default.
     assert p.parse_args(["start", "--no-wire"]).wire is False
     assert p.parse_args(["start", "--port", "6000"]).port == 6000
 

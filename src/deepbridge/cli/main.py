@@ -22,7 +22,10 @@ import sys
 import time
 
 from src.deepbridge.cli import config as cfg
+from src.deepbridge.cli import configcmd
 from src.deepbridge.cli import daemon as dmn
+from src.deepbridge.cli import launch as lch
+from src.deepbridge.cli import settings_spec as spec
 
 # ---------------------------------------------------------------------------
 # Paths and layout
@@ -202,6 +205,17 @@ def _chromium_present(py: str) -> bool:
 def _proxy_env(args, root: str) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = root
+
+    # Saved settings first, so `deepbridge config set` reaches a freshly started proxy. The
+    # child also calls load_dotenv() itself, but only for keys config/settings.py declares —
+    # the DEEPBRIDGE_* ones are read via bare os.getenv and would otherwise never arrive.
+    saved = cfg.read_env(cfg.env_path(root))
+    for setting in spec.SETTINGS:
+        value = saved.get(setting.env)
+        if value:
+            env[setting.env] = value
+
+    # Explicit flags win over saved settings.
     if args.port:
         env["PROXY_PORT"] = str(args.port)
     if args.host:
@@ -213,6 +227,18 @@ def _proxy_env(args, root: str) -> dict:
     if getattr(args, "debug", False):
         env["DEEPSEEK_DEBUG"] = "1"
         env["LOG_LEVEL"] = "DEBUG"
+
+    # Per-run overrides from `start`/`restart`, ignored when not supplied.
+    for setting in spec.SETTINGS:
+        if not setting.live:
+            continue
+        flag = setting.key.replace("-", "_")
+        value = getattr(args, flag, None)
+        if value:
+            if setting.key == "web-search" and value == "auto":
+                env.pop(setting.env, None)
+            else:
+                env[setting.env] = spec.to_env_value(setting, value)
     return env
 
 
@@ -314,7 +340,17 @@ def cmd_start(args) -> int:
         _wire_claude(port, quiet=False)
 
     head("Ready")
-    info("Restart Claude Code, then it is talking to DeepSeek.")
+    if args.wire:
+        # Global mode: settings.json was rewritten, so EVERY session is affected.
+        info("Restart Claude Code — every session now talks to DeepSeek.")
+        info("undo with: deepbridge off")
+    else:
+        # Per-session mode (the default): say so explicitly, because a user who relied on the
+        # old auto-wiring would otherwise find plain `claude` still on Anthropic and assume
+        # the proxy had failed.
+        info("Your Claude Code config was left untouched.")
+        info("run on DeepSeek:  deepbridge          (this session only)")
+        info("plain `claude` still uses Anthropic — both can run at once")
     info("deepbridge status | logs -f | stop")
     return 0
 
@@ -394,14 +430,24 @@ def cmd_status(args) -> int:
         if body.get("pow_pool_ready") is not None:
             info(f"pow pool   {body['pow_pool_ready']} pre-solved")
 
-    # Which provider is Claude Code actually pointed at?
+    # Which provider a PLAIN `claude` uses. Not a warning when it is Anthropic — that is the
+    # normal state now, since `deepbridge` routes per session instead of switching globally.
     provider = _claude_provider()
     if provider == "deepseek":
-        ok("claude     using DeepBridge")
+        info("claude     globally pointed at DeepBridge (deepbridge off to undo)")
     elif provider == "claude":
-        warn("claude     using the real Anthropic API (deepbridge on)")
+        ok("claude     plain `claude` uses Anthropic · `deepbridge` uses DeepSeek")
     else:
         info(f"claude     {provider}")
+
+    # Settings that differ from their default — silence here means "all defaults".
+    values = configcmd.effective(envp)
+    changed = [f"{s.key}={values[s.key]}" for s in spec.SETTINGS
+               if values[s.key] != spec.UNSET
+               and values[s.key] != s.default]
+    if changed:
+        info("settings   " + "  ".join(changed))
+    info("settings   deepbridge config")
 
     if not cfg.credentials_present(envp):
         warn("config     no credentials (deepbridge setup)")
@@ -517,6 +563,92 @@ def cmd_on(args) -> int:
         warn(f"the proxy is not ready on port {port} — start it first (deepbridge start)")
     _wire_claude(port, quiet=False)
     info("Restart Claude Code for the change to take effect.")
+    return 0
+
+
+def cmd_claude(args) -> int:
+    """
+    Launch Claude Code against DeepBridge for THIS session only.
+
+    Nothing global changes: the base URL is handed over in a per-invocation settings file, so
+    a plain `claude` in another terminal still goes to Anthropic and the two run side by side.
+    """
+    root = project_root()
+    port = _resolve_port(args, root)
+
+    if _running_inside_claude_code() and not os.getenv("DEEPBRIDGE_ALLOW_SELF_WIRE"):
+        fail("already inside Claude Code")
+        info("run this from a normal terminal to start a DeepSeek-mode session")
+        return 1
+
+    if lch.claude_on_path() is None:
+        fail("`claude` was not found on PATH")
+        info("install Claude Code first: https://claude.com/claude-code")
+        return 127
+
+    # Checked up front: without it the session starts fine and then fails on the first
+    # message, which reads as a Claude Code bug rather than a proxy that was never started.
+    status, _ = dmn.health(port)
+    if status is None:
+        fail(f"no proxy is running on port {port}")
+        info("start it first:  deepbridge start")
+        return 1
+    if status != 200:
+        warn(f"the proxy on port {port} is still warming up")
+        info("it will answer once the DeepSeek session is live — or check: deepbridge status")
+
+    passthrough = list(getattr(args, "args", None) or [])
+    ok(f"starting Claude Code on DeepSeek (port {port})")
+    info("this session only — a plain `claude` elsewhere still uses Anthropic")
+    return lch.launch(run_dir(root), port, passthrough)
+
+
+def cmd_config(args) -> int:
+    """Show or change settings. Interactive on a terminal, plain text otherwise."""
+    root = project_root()
+    envp = cfg.env_path(root)
+    port = _resolve_port(args, root)
+    action = getattr(args, "action", None)
+
+    if action == "get":
+        try:
+            setting = spec.resolve(args.key)
+        except ValueError as e:
+            fail(str(e))
+            return 1
+        print(configcmd.effective(envp)[setting.key])
+        return 0
+
+    if action in ("set", "unset"):
+        try:
+            setting = spec.resolve(args.key)
+        except ValueError as e:
+            fail(str(e))
+            return 1
+        value = None if action == "unset" else args.value
+        if value is not None:
+            problem = setting.validate(value)
+            if problem:
+                fail(f"{setting.key}: {problem}")
+                return 1
+
+        applied, detail = configcmd.apply_value(envp, port, setting.key, value)
+        shown = "default" if value is None else value
+        ok(f"{setting.key} = {shown}")
+        if applied:
+            info("applied to the running proxy — no restart needed")
+        elif not setting.live:
+            info("restart the proxy to apply:  deepbridge restart")
+        elif detail:
+            warn(f"saved, but not applied: {detail}")
+        else:
+            info("saved — takes effect when the proxy starts")
+        return 0
+
+    # No action: show everything.
+    if sys.stdout.isatty() and configcmd.run_screen(envp, port) == 0:
+        return 0
+    sys.stdout.write(configcmd.render_table(envp))
     return 0
 
 
@@ -677,14 +809,20 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
   deepbridge setup                 configure your DeepSeek login (once)
-  deepbridge start                 run the proxy and point Claude Code at it
-  deepbridge start --headful       show the browser (to clear an anti-bot challenge)
-  deepbridge start --foreground    stay attached, logs on this terminal
+  deepbridge start                 run the proxy (your Claude Code config is untouched)
+  deepbridge                       open Claude Code on DeepSeek — this session only
+  deepbridge -p "fix the test"     same, one-shot; any claude flag is passed through
+  deepbridge config                show/change settings (arrow keys on a terminal)
+  deepbridge config set web-search off
   deepbridge status                what is running, and which provider Claude Code uses
   deepbridge logs -f               follow the proxy log
-  deepbridge off                   put Claude Code back on the real Anthropic API
   deepbridge sessions list         inspect the resume mappings
   deepbridge doctor                diagnose a broken install
+
+running both providers at once:
+  a plain `claude` always uses Anthropic; `deepbridge` uses DeepSeek for that one
+  session. Nothing global changes, so two terminals can use different providers.
+  `deepbridge start --wire` opts into the old behaviour of switching every session.
 """)
     sub = p.add_subparsers(dest="command")
 
@@ -696,16 +834,32 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--force", action="store_true", help="re-enter credentials")
     s.set_defaults(fn=cmd_setup)
 
+    def live_settings(sp):
+        """Per-run overrides for the settings a request re-reads. Rendered from the registry."""
+        for setting in spec.SETTINGS:
+            if not setting.live:
+                continue
+            sp.add_argument(f"--{setting.key}", dest=setting.key.replace("-", "_"),
+                            choices=list(setting.choices) or None,
+                            help=setting.help)
+
     s = sub.add_parser("start", help="start the proxy (daemon by default)")
     common(s)
+    live_settings(s)
     s.add_argument("--foreground", "-f", action="store_true",
                    help="run attached instead of detaching")
     s.add_argument("--headless", dest="headless", action="store_true", default=None,
                    help="run the browser headless")
     s.add_argument("--headful", dest="headless", action="store_false",
                    help="show the browser window (default; needed for a challenge)")
-    s.add_argument("--no-wire", dest="wire", action="store_false", default=True,
-                   help="do not touch ~/.claude/settings.json")
+    # Default OFF: rewriting settings.json switches EVERY Claude Code session, which makes
+    # side-by-side use impossible. Per-session routing is `deepbridge` instead.
+    s.add_argument("--wire", dest="wire", action="store_true", default=False,
+                   help="also switch every Claude Code session (edits ~/.claude/settings.json)")
+    # Kept as a no-op: it was the way to avoid wiring, which is now the default. Silently
+    # accepted so existing scripts and muscle memory keep working.
+    s.add_argument("--no-wire", dest="wire", action="store_false",
+                   help=argparse.SUPPRESS)
     s.add_argument("--timeout", type=float, default=180.0,
                    help="seconds to wait for readiness (default 180)")
     s.add_argument("--debug", action="store_true", help="verbose logs + request dumps")
@@ -718,9 +872,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("restart", help="restart the proxy")
     common(s)
+    live_settings(s)
     s.add_argument("--headless", dest="headless", action="store_true", default=None)
     s.add_argument("--headful", dest="headless", action="store_false")
-    s.add_argument("--no-wire", dest="wire", action="store_false", default=True)
+    s.add_argument("--wire", dest="wire", action="store_true", default=False)
+    s.add_argument("--no-wire", dest="wire", action="store_false", help=argparse.SUPPRESS)
     s.add_argument("--timeout", type=float, default=180.0)
     s.add_argument("--debug", action="store_true")
     s.set_defaults(fn=cmd_restart, foreground=False)
@@ -733,6 +889,34 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--lines", type=int, default=40)
     s.add_argument("-f", "--follow", action="store_true")
     s.set_defaults(fn=cmd_logs)
+
+    s = sub.add_parser("claude", help="open Claude Code on DeepSeek (this session only)")
+    common(s)
+    # REMAINDER so every remaining token reaches Claude Code untouched — including its own
+    # flags, which argparse would otherwise try to interpret as ours.
+    s.add_argument("args", nargs=argparse.REMAINDER,
+                   help="arguments passed straight to `claude`")
+    s.set_defaults(fn=cmd_claude)
+
+    s = sub.add_parser("config", help="show or change settings")
+    common(s)
+    csub = s.add_subparsers(dest="action")
+    g = csub.add_parser("get", help="print one value")
+    g.add_argument("key")
+    g.set_defaults(fn=cmd_config)
+    st = csub.add_parser("set", help="change one value")
+    st.add_argument("key")
+    st.add_argument("value")
+    st.set_defaults(fn=cmd_config)
+    un = csub.add_parser("unset", help="restore the default")
+    un.add_argument("key")
+    un.set_defaults(fn=cmd_config)
+    s.set_defaults(fn=cmd_config, action=None)
+
+    # Bare `deepbridge` launches a session, so `help` needs to be reachable as a word too —
+    # not everyone reaches for --help first.
+    s = sub.add_parser("help", help="show this help")
+    s.set_defaults(fn=lambda _a: (p.print_help(), 0)[1])
 
     s = sub.add_parser("on", help="point Claude Code at DeepBridge")
     common(s)
@@ -764,9 +948,42 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_COMMANDS = ("setup", "start", "stop", "restart", "status", "logs", "claude", "config",
+             "help", "on", "off", "sessions", "doctor", "update", "uninstall", "version")
+
+
+def _is_launch_invocation(argv) -> bool:
+    """
+    True when these args mean "open Claude Code on DeepSeek" rather than a DeepBridge command.
+
+    Bare `deepbridge` launches, and so does `deepbridge -p "..."` — anything whose first token
+    is not one of our commands is meant for Claude Code. `--help`/`--version` are excluded so
+    they keep describing DeepBridge rather than being forwarded.
+    """
+    if not argv:
+        return True
+    first = argv[0]
+    if first in _COMMANDS:
+        return False
+    return first not in ("-h", "--help", "--version", "-V")
+
+
 def main(argv=None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+
+    # Resolved before argparse: an unknown leading flag (`deepbridge -p "hi"`) would otherwise
+    # be rejected as a parse error instead of being handed to Claude Code.
+    if _is_launch_invocation(raw):
+        launch_args = parser.parse_args(["claude"])
+        launch_args.args = raw
+        try:
+            return launch_args.fn(launch_args)
+        except KeyboardInterrupt:
+            print()
+            return 130
+
+    args = parser.parse_args(raw)
     if not getattr(args, "command", None):
         parser.print_help()
         return 0
