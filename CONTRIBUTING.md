@@ -8,7 +8,7 @@ probably belong in a fork.
 
 ```bash
 git clone https://github.com/kenillakhani/deepbridge.git && cd deepbridge
-./scripts/setup.sh                            # builds .venv, installs deps, fetches Chromium
+./scripts/setup.sh                            # .venv + deps (incl. dev tools) + Chromium
 PYTHONPATH=. python -m pytest tests/ -q       # a few seconds, fully offline
 ```
 
@@ -40,7 +40,12 @@ depends on another having run first. CI enforces all four.
 `pyflakes` is the only Python linter here, deliberately: it reports what is *wrong* —
 undefined names, unused imports, shadowed definitions — and has no style opinions, so it
 cannot reject a PR over formatting. A finding is a defect, not a preference. It is pinned in
-`requirements.txt` so your run and CI's agree.
+`requirements-dev.txt` so your run and CI's agree.
+
+The split matters: `requirements.txt` ships inside the release tarball and `setup.sh` installs
+it on every user's machine, so the test runner and linter live in `requirements-dev.txt`
+instead. `setup.sh` installs that file only when it exists — and `build-release.sh` deletes it
+from the tarball — so a checkout gets the dev tools and a user's install stays runtime-only.
 
 ## What makes a good PR here
 

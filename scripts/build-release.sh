@@ -70,6 +70,13 @@ printf '%s' "$VERSION" > "$STAGE/$NAME/VERSION"
 # Belt and braces: never ship secrets, a non-relocatable venv, or local state.
 rm -rf "$STAGE/$NAME/.venv" "$STAGE/$NAME/data" "$STAGE/$NAME/dist" \
        "$STAGE/$NAME/.env" "$STAGE/$NAME/research" 2>/dev/null || true
+
+# Dev-only dependencies (pytest, pyflakes) must not reach a user's install. Removed here
+# rather than via a tar --exclude because the git-checkout path stages with `git ls-files`,
+# which ignores those excludes — the file is tracked, so it would ship.
+# setup.sh installs requirements-dev.txt only when present, so its absence is what makes an
+# installed release runtime-only.
+rm -f "$STAGE/$NAME/requirements-dev.txt" 2>/dev/null || true
 find "$STAGE/$NAME" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 find "$STAGE/$NAME" -name '*.pyc' -delete 2>/dev/null || true
 
@@ -89,7 +96,7 @@ for required in bin/deepbridge scripts/proxy_server.py scripts/setup.sh requirem
                 src/deepbridge/cli/main.py; do
   [[ -e "$STAGE/$NAME/$required" ]] || { echo "  missing from tarball: $required" >&2; exit 1; }
 done
-for forbidden in .env .venv; do
+for forbidden in .env .venv requirements-dev.txt; do
   [[ ! -e "$STAGE/$NAME/$forbidden" ]] || { echo "  MUST NOT ship: $forbidden" >&2; exit 1; }
 done
 

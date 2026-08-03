@@ -34,7 +34,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          # Both files: pytest lives in requirements-dev.txt so it is not shipped to users.
+          pip install -r requirements.txt -r requirements-dev.txt
 
       # No `playwright install` here: the suite is fully offline against a fake DeepSeek
       # client, which is deliberate — tests that needed a real browser and a real login
@@ -70,13 +71,13 @@ jobs:
           python-version: "3.11"
 
       - name: Lint the Python
-        # Installs only pyflakes, not all of requirements.txt: linting needs no browser,
-        # no Flask, no curl_cffi. The pin lives in requirements.txt so a contributor running
-        # it locally gets the same version — an unpinned linter can fail a green branch when
-        # a new release adds a check.
+        # Installs only pyflakes, not the whole dev set: linting needs no browser, no Flask,
+        # no curl_cffi, no pytest. The pin lives in requirements-dev.txt so a contributor
+        # running it locally gets the same version — an unpinned linter can fail a green
+        # branch the day a new release adds a check.
         run: |
           python -m pip install --upgrade pip
-          pip install "$(grep -E '^pyflakes' requirements.txt)"
+          pip install "$(grep -E '^pyflakes' requirements-dev.txt)"
           python -m pyflakes src/ config/ tests/ scripts/
 
   shellcheck:

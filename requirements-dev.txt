@@ -1,0 +1,17 @@
+# Development-only dependencies: the test suite and the linter.
+#
+# Kept out of requirements.txt because that file ships inside the release tarball and
+# scripts/setup.sh installs it on every user's machine — a user running the proxy has no use
+# for pytest or pyflakes, and shipping them puts tooling in a runtime environment.
+#
+# Install alongside the runtime deps when working on DeepBridge:
+#
+#     pip install -r requirements.txt -r requirements-dev.txt
+#
+# scripts/setup.sh does this automatically when this file is present, so a git checkout gets
+# the dev tools and an installed release does not.
+#
+# Pinned so a contributor's run and CI's agree: an unpinned linter can start failing a green
+# branch the day a new release adds a check.
+pytest>=7.4,<9.0
+pyflakes>=3.2,<4.0

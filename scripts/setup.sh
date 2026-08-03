@@ -78,6 +78,14 @@ echo "  Installing dependencies ..."
 "$VENV/bin/python" -m pip install --upgrade pip --quiet
 "$VENV/bin/python" -m pip install -r "$ROOT/requirements.txt" --quiet
 
+# Dev tools (pytest, pyflakes) only when this file is present. It is deliberately excluded
+# from the release tarball, so a git checkout gets them and a user's install does not — the
+# one condition that distinguishes "working on DeepBridge" from "running it".
+if [[ -f "$ROOT/requirements-dev.txt" ]]; then
+  echo "  Installing dev dependencies (checkout detected) ..."
+  "$VENV/bin/python" -m pip install -r "$ROOT/requirements-dev.txt" --quiet
+fi
+
 echo "  Ensuring Chromium is installed for Playwright ..."
 "$VENV/bin/python" -m playwright install chromium
 

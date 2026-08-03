@@ -65,7 +65,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          # requirements-dev.txt for pytest: the suite gates the release.
+          pip install -r requirements.txt -r requirements-dev.txt
 
       # Playwright's browser is NOT needed: the whole suite runs offline against a fake
       # DeepSeek client, which is what makes it usable in CI at all.
