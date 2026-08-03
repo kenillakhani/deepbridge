@@ -1,14 +1,22 @@
 """
-Operational endpoints: health/readiness and the session-resume mapping.
+Operational endpoints: health/readiness, the session-resume mapping, and live settings.
 
 `/sessions` exists because resume state was otherwise only inferable from log lines. It
 exposes which Claude Code session is bound to which DeepSeek chat, how many turns have been
 replayed, and how stale each binding is — and lets one bad mapping be dropped without
 restarting the proxy or wiping everything.
+
+`/config` exists because a running proxy's environment is fixed at spawn, so `deepbridge
+config set` could persist a value the proxy would go on ignoring until its next restart. The
+reasoning and search settings are re-read on every request, so pushing them here takes effect
+on the next turn.
 """
 import logging
+import os
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, jsonify, request
+
+from src.deepbridge.cli import settings_spec as spec
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +65,65 @@ def health():
     """
     info = _service().health()
     return jsonify(info), (200 if info["client_ready"] else 503)
+
+
+def _effective_config() -> dict:
+    """What each setting resolves to in THIS process, right now."""
+    return {
+        s.key: spec.from_env_value(s, os.environ.get(s.env))
+        for s in spec.SETTINGS
+    }
+
+
+@bp.get("/config")
+def get_config():
+    """The settings the proxy is actually using — the answer to 'did my change apply?'."""
+    return jsonify({
+        "settings": _effective_config(),
+        "live_keys": [s.key for s in spec.SETTINGS if s.live],
+    })
+
+
+@bp.post("/config")
+def set_config():
+    """
+    Apply settings to this running process.
+
+    Only the per-request settings are accepted. A restart-required key is REJECTED rather
+    than stored: writing it here would change nothing (config/settings.py read it once at
+    import) while reporting success, which is the one outcome worse than refusing.
+    """
+    payload = request.get_json(force=True, silent=True)
+    if not isinstance(payload, dict) or not payload:
+        return jsonify({"error": "expected a JSON object of settings"}), 400
+
+    for key, value in payload.items():
+        setting = spec.BY_KEY.get(key)
+        if setting is None:
+            return jsonify({"error": f"unknown setting '{key}'"}), 400
+        if not setting.live:
+            return jsonify({
+                "error": f"'{key}' cannot be changed on a running proxy — restart to apply",
+            }), 409
+        if value is not None:
+            if not isinstance(value, str):
+                return jsonify({"error": f"'{key}' must be a string or null"}), 400
+            # Accept either the display form ("on") or the wire form ("1"); validate against
+            # whichever the setting declares so a bad value never reaches the request path.
+            display = spec.from_env_value(setting, value)
+            problem = setting.validate(display)
+            if problem and setting.validate(value):
+                return jsonify({"error": f"'{key}': {problem}"}), 400
+
+    for key, value in payload.items():
+        setting = spec.BY_KEY[key]
+        if value is None:
+            os.environ.pop(setting.env, None)
+        else:
+            os.environ[setting.env] = value
+        logger.info("config: %s -> %s (live)", key, "unset" if value is None else value)
+
+    return jsonify({"settings": _effective_config()})
 
 
 @bp.get("/sessions")
