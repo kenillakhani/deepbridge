@@ -45,15 +45,18 @@ def _wait_for_login(page, timeout_sec=90):
         "#chat-input",
         "[data-testid='chat-input']",
     ]
+    # A short per-selector timeout with a short sleep between sweeps. The old 1s-per-selector
+    # probe meant one full sweep of five selectors could itself take 5s before the 2s sleep
+    # even began, so the chat interface could be up for ~7s before this noticed.
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         for sel in selectors:
             try:
-                if page.locator(sel).first.is_visible(timeout=1000):
+                if page.locator(sel).first.is_visible(timeout=200):
                     return True
             except:
                 pass
-        time.sleep(2)
+        time.sleep(0.25)
     return False
 
 
@@ -93,7 +96,9 @@ def _automated_login(page: Page) -> bool:
             "button:has-text('Sign in')",
             "a[href*='login']",
         ], timeout=15000)
-        page.wait_for_timeout(3000)
+        # The form is awaited by _fill_with_fallback below, which waits for the element
+        # itself — so a blind 3s pause here only delayed a check that already blocks.
+        page.wait_for_timeout(500)
 
     # Step 1: Enter email
     logger.info("Step 1: Entering email...")
@@ -111,7 +116,6 @@ def _automated_login(page: Page) -> bool:
         page.screenshot(path="login_step_email_failed.png")
         return False
 
-    page.wait_for_timeout(1000)
 
     # Step 2: Enter password (both fields are on the same page)
     logger.info("Step 2: Entering password...")
@@ -126,7 +130,6 @@ def _automated_login(page: Page) -> bool:
         page.screenshot(path="login_step_password_failed.png")
         return False
 
-    page.wait_for_timeout(1000)
 
     # Step 3: Click the "Log in" button
     logger.info("Step 3: Clicking Log in button...")
@@ -149,10 +152,15 @@ def _automated_login(page: Page) -> bool:
     # Step 4: Wait for redirect to chat interface
     logger.info("Step 4: Waiting for chat interface after login...")
 
-    # First wait for the login form to disappear (means we're navigating away)
+    # Wait for the login form to disappear (means we're navigating away).
+    #
+    # Polled at 250ms rather than 1s, and WITHOUT a leading wait: the submit usually resolves
+    # in well under a second, so the old "sleep 1s, then check" loop spent most of its time
+    # asleep after the page had already moved on. Same 30s ceiling, checked 4x as often.
     logger.info("Waiting for login form to disappear...")
-    for i in range(30):
-        page.wait_for_timeout(1000)
+    deadline = time.time() + 30
+    next_report = 0.0
+    while time.time() < deadline:
         try:
             # Check if email input is no longer visible (we navigated away)
             email_input = page.locator("input[placeholder*='Phone' i], input[placeholder*='email' i], input[type='email']").first
@@ -162,8 +170,10 @@ def _automated_login(page: Page) -> bool:
         except:
             logger.info("Login form disappeared – redirecting...")
             break
-        if i % 5 == 0:
-            logger.info("Still on login page... (%d/30)", i + 1)
+        if time.time() >= next_report:
+            logger.info("Still on login page...")
+            next_report = time.time() + 5
+        page.wait_for_timeout(250)
 
     # Now wait for chat interface
     logged_in = _wait_for_login(page, timeout_sec=settings.LOGIN_TIMEOUT)
