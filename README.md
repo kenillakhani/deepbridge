@@ -101,7 +101,7 @@ deepbridge --model claude-opus-4-8        # the id is ignored; DeepSeek answers
 <details>
 <summary>How it avoids touching your config — and the old global switch</summary>
 
-`deepbridge` hands Claude Code a one-line settings file for that single invocation
+`deepbridge` hands Claude Code a small settings file for that single invocation
 (`claude --settings …`), which takes precedence over both your shell environment and
 `~/.claude/settings.json`. Nothing on disk changes, so there is nothing to undo and no
 restart to remember.
