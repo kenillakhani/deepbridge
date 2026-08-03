@@ -295,9 +295,16 @@ class BrowserSession:
         """
         Whether the page backing this session can still be driven.
 
-        `is_closed()` rather than an `evaluate()` round trip: it answers from Playwright's
-        local state, so it costs nothing and cannot itself hang. That is the point — a
-        readiness probe must not be able to block on the thing it is probing.
+        `is_closed()` alone is NOT sufficient, and trusting it is what let a dead browser go
+        unnoticed for an hour. It reports Playwright's LOCAL view: when Chromium exits on its
+        own — killed, crashed, or shut down gracefully — nothing updates that flag, so it
+        keeps answering "open" for a browser that no longer exists. Every request then failed
+        with TargetClosedError while the readiness probe insisted the session was fine.
+
+        So the cheap local check runs first (it is authoritative when it says *closed*), and
+        is confirmed by a trivial `evaluate` — the only way to learn whether the other end of
+        the connection still answers. The round trip is one tiny JS expression against an
+        already-open page.
 
         MUST run on the browser thread (Playwright objects are thread-bound), so callers go
         through `PersistentSession.page_is_alive`, never here directly.
@@ -306,8 +313,13 @@ class BrowserSession:
         if page is None:
             return False
         try:
-            return not page.is_closed()
+            if page.is_closed():
+                return False
+            # Confirm the browser process is actually reachable, not just locally "open".
+            page.evaluate("1")
+            return True
         except Exception:
-            # The driver connection itself is gone — strictly worse than a closed page.
+            # A closed target, a torn-down driver connection, a dead process — all mean the
+            # same thing to a caller: this session cannot serve a request.
             return False
 
