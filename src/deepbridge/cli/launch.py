@@ -30,14 +30,40 @@ from typing import List, Optional
 # real credential.
 _PLACEHOLDER_KEY = "sk-deepbridge-local-proxy"
 
-_TEMPLATE = (
-    '{\n'
-    '  "env": {\n'
-    '    "ANTHROPIC_BASE_URL": "%s",\n'
-    '    "ANTHROPIC_API_KEY": "%s"\n'
-    '  }\n'
-    '}\n'
-)
+
+def _key_id(key: str) -> str:
+    """
+    How Claude Code identifies a key in `customApiKeyResponses` — its last 20 characters.
+
+    Matches the client's own `key.trim().slice(-20)`. Derived rather than hardcoded so
+    changing _PLACEHOLDER_KEY cannot silently un-approve it.
+    """
+    return key.strip()[-20:]
+
+
+def _settings(port: int) -> dict:
+    """
+    The settings Claude Code is launched with.
+
+    `customApiKeyResponses.approved` pre-approves our own placeholder. Without it, Claude Code
+    sees an unrecognised ANTHROPIC_API_KEY and interrupts startup with "Detected a custom API
+    key in your environment · Do you want to use this API key?" — where the *recommended*
+    answer is No, which leaves the session unable to talk to the proxy.
+
+    That prompt is a good default when a stray key really is in someone's environment. Here
+    the key is one DeepBridge just wrote itself, three lines above, so asking the user to
+    vouch for it is noise that makes the wrong answer look right.
+    """
+    return {
+        "env": {
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+            "ANTHROPIC_API_KEY": _PLACEHOLDER_KEY,
+        },
+        "customApiKeyResponses": {
+            "approved": [_key_id(_PLACEHOLDER_KEY)],
+            "rejected": [],
+        },
+    }
 
 
 def settings_file_path(run_dir: str, port: int) -> str:
@@ -56,7 +82,8 @@ def write_session_settings(run_dir: str, port: int) -> str:
     path = settings_file_path(run_dir, port)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        f.write(_TEMPLATE % (f"http://127.0.0.1:{port}", _PLACEHOLDER_KEY))
+        json.dump(_settings(port), f, indent=2)
+        f.write("\n")
     os.replace(tmp, path)
     return path
 
