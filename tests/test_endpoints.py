@@ -31,6 +31,76 @@ def test_health_reports_starting_until_client_ready():
     assert r2.get_json()["status"] == "ok"
 
 
+# ---------------------------------------------------------------------------
+# A dead browser session must not report healthy.
+#
+# `client_ready` only meant "the client object exists". The Chromium page behind it can die —
+# crash, closed by hand, torn down by something else driving the same profile — and nothing
+# noticed: /health kept answering 200 while every request failed with "Target page closed".
+# ---------------------------------------------------------------------------
+
+class _DeadSession:
+    """A transport whose page has gone."""
+    def page_is_alive(self):
+        return False
+
+
+class _WedgedSession:
+    """A transport that cannot answer — a browser thread stuck mid-call."""
+    def page_is_alive(self):
+        raise TimeoutError("browser call timed out")
+
+
+def test_health_is_degraded_when_the_session_is_dead():
+    client, service = make_app(["hi"])
+    service.get_client()
+    assert client.get("/health").status_code == 200      # healthy first
+
+    service._client.session = _DeadSession()
+    r = client.get("/health")
+    body = r.get_json()
+    assert r.status_code == 503, "a dead session must not report healthy"
+    assert body["status"] == "degraded"
+    assert body["client_exists"] is True                 # the object is still there...
+    assert body["session_live"] is False                 # ...but it cannot serve
+    assert body["client_ready"] is False
+
+
+def test_degraded_is_distinct_from_starting():
+    """
+    Both are 503, but they need opposite responses: `starting` resolves itself, `degraded`
+    needs a restart. Collapsing them leaves an operator waiting for a recovery that cannot
+    happen.
+    """
+    client, service = make_app(["hi"])
+    assert client.get("/health").get_json()["status"] == "starting"
+    service.get_client()
+    service._client.session = _DeadSession()
+    assert client.get("/health").get_json()["status"] == "degraded"
+
+
+def test_health_never_raises_when_the_probe_fails():
+    # The probe runs on the browser thread; a wedged one must degrade the report, not hang or
+    # 500 the endpoint that exists to report exactly that condition.
+    client, service = make_app(["hi"])
+    service.get_client()
+    service._client.session = _WedgedSession()
+    r = client.get("/health")
+    assert r.status_code == 503
+    assert r.get_json()["status"] == "degraded"
+
+
+def test_a_client_without_the_probe_is_treated_as_live():
+    """
+    Reporting a browser problem for a proxy that has no browser would be a worse lie than the
+    one this fixes. The fake client in these tests has no `session`, and must still read ok.
+    """
+    client, service = make_app(["hi"])
+    service.get_client()
+    assert not hasattr(service._client, "session")
+    assert client.get("/health").get_json()["status"] == "ok"
+
+
 def test_health_includes_uptime_and_counters():
     client, _ = make_app()
     body = client.get("/health").get_json()

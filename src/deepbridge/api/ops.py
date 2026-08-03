@@ -59,9 +59,13 @@ def health():
     """
     Liveness/readiness probe.
 
-    Returns 503 while the browser session is still warming up, so a supervisor or wait-for
-    script can distinguish "starting" from "ready" — a flat 200 made a not-yet-logged-in
-    proxy look healthy and the first real request then paid the whole login cost or failed.
+    503 while the browser session is warming up, so a supervisor or wait-for script can tell
+    "starting" from "ready" — a flat 200 made a not-yet-logged-in proxy look healthy and the
+    first real request then paid the whole login cost or failed.
+
+    Also 503 once the session has DIED. `status` separates the two: `starting` resolves on its
+    own, `degraded` needs `deepbridge restart`. Previously a dead Chromium page still reported
+    200 and every request failed with "Target page closed".
     """
     info = _service().health()
     return jsonify(info), (200 if info["client_ready"] else 503)

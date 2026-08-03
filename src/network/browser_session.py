@@ -291,3 +291,23 @@ class BrowserSession:
     def get_context(self):
         return self._context
 
+    def page_is_alive(self) -> bool:
+        """
+        Whether the page backing this session can still be driven.
+
+        `is_closed()` rather than an `evaluate()` round trip: it answers from Playwright's
+        local state, so it costs nothing and cannot itself hang. That is the point — a
+        readiness probe must not be able to block on the thing it is probing.
+
+        MUST run on the browser thread (Playwright objects are thread-bound), so callers go
+        through `PersistentSession.page_is_alive`, never here directly.
+        """
+        page = self._page
+        if page is None:
+            return False
+        try:
+            return not page.is_closed()
+        except Exception:
+            # The driver connection itself is gone — strictly worse than a closed page.
+            return False
+

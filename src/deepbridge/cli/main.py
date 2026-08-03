@@ -404,6 +404,11 @@ def cmd_status(args) -> int:
     if proc and status == 200:
         up = _fmt_age((body or {}).get("uptime_seconds") or 0)
         ok(f"proxy      running (pid {proc.pid}, port {probe_port}, up {up})")
+    elif proc and (body or {}).get("status") == "degraded":
+        # The browser page died under a still-running process. Distinguished from "starting"
+        # because the fix is the opposite: this one will never recover on its own.
+        fail(f"proxy      running (pid {proc.pid}) but its DeepSeek session is dead")
+        info("           the browser page closed — restart to recover:  deepbridge restart")
     elif proc:
         warn(f"proxy      process alive (pid {proc.pid}) but health says "
              f"{status or 'nothing on port ' + str(probe_port)}")

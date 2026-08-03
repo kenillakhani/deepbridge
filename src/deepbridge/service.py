@@ -63,6 +63,30 @@ class ProxyService:
         """True once the DeepSeek client (and its browser session) exists."""
         return self._client is not None
 
+    def session_is_live(self) -> bool:
+        """
+        Whether the browser session can actually serve a request right now.
+
+        `client_ready` only says the client OBJECT exists. The Chromium page behind it can die
+        — crash, be closed by hand, or be torn down by something else driving the same profile
+        — and nothing noticed: /health kept answering 200 while every real request failed with
+        "Target page closed". This is the difference between "constructed" and "usable".
+
+        A client that cannot be asked (a fake in tests, or a transport without the probe) is
+        treated as live: the alternative is reporting a browser problem for a proxy that has no
+        browser, which would be a worse lie than the one this fixes.
+        """
+        if self._client is None:
+            return False
+        probe = getattr(getattr(self._client, "session", None), "page_is_alive", None)
+        if not callable(probe):
+            return True
+        try:
+            return bool(probe())
+        except Exception as e:
+            logger.debug("liveness probe failed: %s", e)
+            return False
+
     def get_client(self):
         """
         Return the DeepSeek client, building it on first use.
@@ -97,10 +121,29 @@ class ProxyService:
         """
         import time
 
-        ready = self.client_ready
+        exists = self.client_ready
+        # Probed only once the client exists: before that there is nothing to ask, and
+        # "starting" is already the right answer.
+        live = self.session_is_live() if exists else False
+        ready = exists and live
+
+        if not exists:
+            status = "starting"
+        elif not live:
+            # Distinct from "starting" on purpose. Both are 503, but they need opposite
+            # responses: starting resolves itself, a dead session needs a restart. Collapsing
+            # them would leave an operator waiting for a recovery that cannot happen.
+            status = "degraded"
+        else:
+            status = "ok"
+
         info: Dict[str, Any] = {
-            "status": "ok" if ready else "starting",
+            "status": status,
             "client_ready": ready,
+            # Reported separately so the two failure modes are distinguishable in a log or a
+            # dashboard, not just in the status string.
+            "client_exists": exists,
+            "session_live": live,
             "uptime_seconds": round(time.time() - self.started_at, 1),
             "requests": dict(self.metrics),
         }

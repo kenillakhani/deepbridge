@@ -153,6 +153,25 @@ class PersistentSession:
                     self.tls_session.cookies.set(ck["name"], ck["value"], domain=ck["domain"])
         self._run(_do)
 
+    def page_is_alive(self, timeout: float = 2.0) -> bool:
+        """
+        Whether the browser page is still usable, without blocking on it.
+
+        Bounded on purpose. `_run` hands work to the browser thread and waits, so an
+        unbounded probe would hang for as long as that thread is busy — and a wedged browser
+        thread is precisely the condition a readiness check exists to surface. A timeout is
+        therefore reported as NOT alive: a session that cannot answer in two seconds cannot
+        serve a request either.
+        """
+        if self._start_error is not None:
+            return False
+        try:
+            return bool(self._run(self.browser_session.page_is_alive, timeout=timeout))
+        except Exception:
+            # TimeoutError, a dead browser thread, a torn-down driver — every one of them
+            # means "cannot serve a request", which is all the caller needs to know.
+            return False
+
     def create_session(self) -> str:
         return self._run(self.browser_session.create_session)
 
