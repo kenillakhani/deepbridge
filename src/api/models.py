@@ -24,3 +24,6 @@ class ChatResponse(BaseModel):
     # (a display string) because it must round-trip as parent_message_id, which the
     # DeepSeek API validates as a u32 — a string there causes a 422.
     message_id: Optional[Any] = None
+    # Web results DeepSeek grounded this answer in, when search ran for the turn. Present so
+    # the caller can cite them; DeepSeek does not put the links in the answer text itself.
+    search_results: List[Dict[str, Any]] = []
