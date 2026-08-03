@@ -5,6 +5,7 @@ request-safety guards.
 Each test builds its own app+service via tests.helpers, so there is no shared state and no
 browser is ever started.
 """
+import json
 import sys
 import os
 
@@ -167,6 +168,120 @@ def test_two_services_coexist_in_one_process():
     assert a_service.tracker.size() == 1
     assert b_service.tracker.size() == 0
     assert a_service.db_path != b_service.db_path
+
+
+# ---------------------------------------------------------------------------
+# /config — applying settings to a RUNNING proxy
+#
+# The proxy's environment is fixed when it spawns, so `deepbridge config set` would otherwise
+# persist a value the proxy keeps ignoring until its next restart. This endpoint is what makes
+# a change take effect on the next turn.
+# ---------------------------------------------------------------------------
+
+def _config_env_guard():
+    """Save/restore the settings this endpoint mutates, so tests don't leak into each other."""
+    from src.deepbridge.cli import settings_spec as spec
+    return {s.env: os.environ.get(s.env) for s in spec.SETTINGS}
+
+
+def _config_env_restore(saved):
+    for name, val in saved.items():
+        if val is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = val
+
+
+def test_config_get_reports_effective_settings():
+    client, _ = make_app()
+    body = client.get("/config").get_json()
+    assert "settings" in body and "live_keys" in body
+    assert "thinking-threshold" in body["settings"]
+    # Only the per-request settings may be pushed live.
+    assert set(body["live_keys"]) == {
+        "thinking-threshold", "effort", "effort-default", "web-search"}
+
+
+def test_config_post_applies_a_live_setting():
+    saved = _config_env_guard()
+    try:
+        client, _ = make_app()
+        r = client.post("/config", json={"thinking-threshold": "low"})
+        assert r.status_code == 200
+        assert r.get_json()["settings"]["thinking-threshold"] == "low"
+        assert os.environ["DEEPBRIDGE_THINKING_THRESHOLD"] == "low"
+    finally:
+        _config_env_restore(saved)
+
+
+def test_config_post_null_clears_a_setting():
+    saved = _config_env_guard()
+    try:
+        client, _ = make_app()
+        client.post("/config", json={"web-search": "0"})
+        client.post("/config", json={"web-search": None})
+        assert "DEEPBRIDGE_WEB_SEARCH" not in os.environ
+    finally:
+        _config_env_restore(saved)
+
+
+def test_config_post_rejects_a_restart_required_setting():
+    """
+    Accepting `port` here would report success while changing nothing — config/settings.py
+    read it once at import. Refusing is the honest answer.
+    """
+    saved = _config_env_guard()
+    try:
+        client, _ = make_app()
+        r = client.post("/config", json={"port": "9999"})
+        assert r.status_code == 409
+        assert "restart" in r.get_json()["error"]
+    finally:
+        _config_env_restore(saved)
+
+
+def test_config_post_rejects_unknown_and_invalid_values():
+    saved = _config_env_guard()
+    try:
+        client, _ = make_app()
+        assert client.post("/config", json={"nope": "x"}).status_code == 400
+        assert client.post("/config", json={"thinking-threshold": "turbo"}).status_code == 400
+        assert client.post("/config", json={}).status_code == 400
+        assert client.post("/config", json=[1, 2]).status_code == 400
+        # A bad value must not be half-applied.
+        assert os.environ.get("DEEPBRIDGE_THINKING_THRESHOLD") != "turbo"
+    finally:
+        _config_env_restore(saved)
+
+
+def test_config_change_alters_request_behaviour():
+    """
+    The point of the endpoint: the SAME prompt behaves differently after the push, with no
+    restart. Asserting the reported value alone would not prove the request path picked it up.
+    """
+    saved = _config_env_guard()
+    try:
+        client, service = make_app(["one", "two"])
+        tools = [{"name": "WebSearch", "description": "Search the web.",
+                  "input_schema": {"type": "object",
+                                   "properties": {"q": {"type": "string"}}}}]
+
+        def turn(conversation, text):
+            # Distinct conversation ids: two identical bodies would resolve to the same
+            # tracked turn and the second would never reach the client.
+            client.post("/v1/messages", json={
+                "model": "m", "max_tokens": 50, "tools": tools,
+                "metadata": {"user_id": json.dumps({"session_id": conversation})},
+                "messages": [{"role": "user", "content": text}]})
+
+        turn("c1", "search the web for rust")
+        client.post("/config", json={"web-search": "0"})
+        turn("c2", "search the web for go")
+
+        assert service.fake_client.search_flags == [True, False], (
+            "the second turn should not have searched")
+    finally:
+        _config_env_restore(saved)
 
 
 if __name__ == "__main__":
