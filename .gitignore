@@ -11,14 +11,13 @@ __pycache__/
 venv/
 .python-version.bak
 
-# Local runtime artifacts
-data/browser_profile/
-data/session.json
-data/proxies.json
-data/conversations.db
-data/conversations.db-wal
-data/conversations.db-shm
-data/debug/
+# Local runtime artifacts.
+#
+# Ignore the whole directory rather than listing files: everything under data/ is generated
+# at runtime (browser profile, resume database, logs, PID files, debug dumps, session
+# exports). Enumerating them meant each new artifact leaked into `git status` until someone
+# noticed — `sessions export` writes real DeepSeek chat ids, which must never be committed.
+data/
 logs/
 *.log
 *.png
