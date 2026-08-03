@@ -420,7 +420,9 @@ applies it to an already-running proxy.
 | `` `claude` was not found on PATH `` | Install Claude Code itself; DeepBridge only supplies the model behind it |
 | `deepbridge` opened Anthropic, not DeepSeek | You typed `claude`, not `deepbridge`. `deepbridge status` shows which provider each one uses |
 | A setting didn't take effect | Server settings need `deepbridge restart` — `deepbridge config set` tells you which ones. `deepbridge config` shows what is actually in force |
-| `/health` returns 503 | Still warming up. It flips to 200 when the session is live |
+| `/health` returns 503, `"status": "starting"` | Still warming up. It flips to 200 when the session is live |
+| `/health` returns 503, `"status": "degraded"` | The browser session died — this will not recover on its own: `deepbridge restart` |
+| `[proxy error] … Target page closed` | Same thing, seen from a request. `deepbridge status` confirms it; `deepbridge restart` fixes it |
 | Anti-bot challenge on first login | `deepbridge start --headful`, clear it in the window; the profile keeps the session |
 | `[DeepSeek rate limit] Messages too frequent` | The free chat throttles rapid requests. Reported as text rather than silence, and not retried — wait a few seconds |
 | `[DeepSeek auth error] … run deepbridge setup` | The stored web session expired. `deepbridge setup` logs in again |
