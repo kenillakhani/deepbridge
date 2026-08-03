@@ -122,3 +122,46 @@ jobs:
             || { echo "::error::doctor did not report the missing credentials"; exit 1; }
           echo "$out" | grep -q "deps       installed" \
             || { echo "::error::doctor did not confirm the dependencies"; exit 1; }
+
+      - name: Settings must work in the installed copy
+        # `config` spans three modules that are easy to leave out of the tarball
+        # (settings_spec, configcmd, and the .env writer). Importing them only happens when
+        # the command actually runs, so a packaging mistake would ship silently and surface
+        # as an ImportError on the user's first `deepbridge config`.
+        run: |
+          set -e
+          export PATH="/tmp/dbhome/.local/bin:$PATH"
+          # Piped, so this exercises the non-TTY table rather than blocking on curses.
+          deepbridge config | tee /tmp/cfg.txt
+          grep -q "thinking-threshold" /tmp/cfg.txt \
+            || { echo "::error::config did not list the settings"; exit 1; }
+          # Round-trip a real value through the .env writer.
+          deepbridge config set web-search off
+          [ "$(deepbridge config get web-search)" = "off" ] \
+            || { echo "::error::config set/get did not round-trip"; exit 1; }
+          deepbridge config unset web-search
+          [ "$(deepbridge config get web-search)" = "auto" ] \
+            || { echo "::error::config unset did not restore the default"; exit 1; }
+          # A bad value must be refused, not written.
+          deepbridge config set thinking-threshold bogus && {
+            echo "::error::an invalid value was accepted"; exit 1; }
+          echo "settings verified"
+
+      - name: The launcher must refuse cleanly with no proxy running
+        # `deepbridge` with no proxy up must say so and exit non-zero. Before the preflight
+        # check this launched a session that failed on its first message, which reads as a
+        # Claude Code bug rather than a proxy that was never started.
+        run: |
+          set -e
+          export PATH="/tmp/dbhome/.local/bin:$PATH"
+          out="$(deepbridge claude 2>&1 || true)"
+          echo "$out"
+          # Three refusals are all correct, and which one fires depends on the runner: no
+          # `claude` on PATH, no proxy listening, or (if the job ever runs inside Claude Code)
+          # the nested-launch guard. Assert it refused with a reason, not which reason.
+          echo "$out" | grep -Eq "no proxy is running|was not found on PATH|already inside Claude Code" \
+            || { echo "::error::the launcher did not refuse cleanly"; exit 1; }
+          # It must also exit non-zero, or a script would treat the refusal as success.
+          deepbridge claude >/dev/null 2>&1 && {
+            echo "::error::the launcher exited 0 despite refusing"; exit 1; }
+          echo "launcher verified"

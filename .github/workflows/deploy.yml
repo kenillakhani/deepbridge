@@ -36,6 +36,27 @@ jobs:
       HAVE_AWS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && 'yes' || '' }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # Full history: the released-commit check below needs main, and `git describe`
+          # inside build-release.sh needs the tags. A shallow clone has neither.
+          fetch-depth: 0
+
+      # Runs before anything is built, because the cheapest release to abort is one that
+      # never produced an artifact.
+      - name: Validate the tag
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          # The trigger is `v*`, which also matches `vfoo` or `v1.2` — a typo would publish a
+          # release named after it and break the install URL's version discovery.
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+            || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+          # A tag on a stray or unpushed commit would ship code that never passed CI on main.
+          git fetch -q origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$TAG is not on origin/main — refusing to release"; exit 1; }
+          echo "$TAG is valid and on main"
 
       - uses: actions/setup-python@v6
         with:
