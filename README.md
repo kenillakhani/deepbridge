@@ -184,6 +184,65 @@ with a Chrome TLS fingerprint. A background pool pre-solves PoW tokens so most r
 the 2-4s cost.
 </details>
 
+## Reasoning effort
+
+Claude Code's `--effort` flag drives DeepSeek's DeepThink.
+
+Claude Code sends a reasoning-effort level on every request — `low`, `medium`, `high`,
+`xhigh`, or `max`. DeepSeek has no matching scale; it has one switch, DeepThink. So the
+level is read as a **threshold**: at or above it DeepThink runs, below it the turn stays
+fast.
+
+```bash
+claude --effort xhigh    # reasons
+claude --effort low      # doesn't
+```
+
+Default threshold is `high`, which lines up with Claude Code's own coding default of
+`xhigh` — real work reasons, routine turns don't pay for it. Move the line, or ignore the
+client entirely:
+
+| Variable | Default | |
+|---|---|---|
+| `DEEPBRIDGE_THINKING_THRESHOLD` | `high` | Lowest level that enables DeepThink. `low` = always, `max` = effectively never |
+| `DEEPBRIDGE_EFFORT` | unset | Pin a level, ignoring the client |
+| `DEEPBRIDGE_EFFORT_DEFAULT` | `high` | Level assumed when the client sends none |
+
+DeepSeek's own reasoning text is never forwarded to Claude Code — only the answer.
+
+## Web search
+
+`WebSearch` / `WebFetch` are answered by DeepSeek's own search.
+
+When Claude Code offers a web tool **and** the latest turn actually needs the web — a URL,
+or search-shaped intent — DeepBridge flips DeepSeek's `search_enabled` for that turn and
+appends the sources to the answer:
+
+```
+> what's the latest stable Rust release?
+
+Rust 1.8x, released ...
+
+---
+**Sources**
+- [Rust Blog](https://blog.rust-lang.org/)
+```
+
+No client round trip: the answer is already grounded, and the system prompt tells the model
+not to also call `WebSearch` for that turn.
+
+Intent is required, not just the tool. Claude Code sends `WebSearch` on nearly every request,
+so keying on presence alone would leave search on for the whole session and slow down every
+`ls`. Only the newest user turn is examined — otherwise one "search the web" would latch it
+on for the rest of the conversation. `search the codebase for foo` is a Grep, not a web query.
+
+| Variable | Default | |
+|---|---|---|
+| `DEEPBRIDGE_WEB_SEARCH` | unset | `1` = always search, `0` = never (Claude Code's own tool handles it), unset = automatic |
+
+**Attachments win.** DeepSeek rejects file refs when search is on, so a turn carrying an
+image or PDF never searches — losing your file is worse than not searching.
+
 ## Configuration
 
 All optional — see [`.env.example`](.env.example). The ones that matter:
@@ -194,6 +253,8 @@ All optional — see [`.env.example`](.env.example). The ones that matter:
 | `PROXY_HOST` | `127.0.0.1` | **Loopback by default** — no auth, and it drives your logged-in account |
 | `DEEPSEEK_HEADLESS` | `0` | Headful first, so you can clear an anti-bot challenge |
 | `CONVERSATION_TTL_SECONDS` | 30 days | How long a resume mapping is kept |
+| `DEEPBRIDGE_THINKING_THRESHOLD` | `high` | Effort level at which DeepThink turns on |
+| `DEEPBRIDGE_WEB_SEARCH` | unset | Force DeepSeek's web search on (`1`) or off (`0`) |
 | `DEEPSEEK_DEBUG` | off | Dump full prompts to `data/debug/` — includes your source code |
 
 ## Troubleshooting
@@ -203,6 +264,8 @@ All optional — see [`.env.example`](.env.example). The ones that matter:
 | `/health` returns 503 | Still warming up. It flips to 200 when the session is live |
 | Anti-bot challenge on first login | `deepbridge start --headful`, clear it in the window; the profile keeps the session |
 | `[DeepSeek rate limit] Messages too frequent` | The free chat throttles rapid requests. Reported as text rather than silence, and not retried — wait a few seconds |
+| `[DeepSeek auth error] ... run deepbridge setup` | The stored web session expired. `deepbridge setup` logs in again |
+| `[DeepSeek session error] ... no longer recognizes this conversation` | A resumed chat outlived the message it chained onto, and a fresh session didn't help either. Send again to start clean — rare; the retry normally recovers silently |
 | `model may not exist` in Claude Code | Add your model id to `ADVERTISED_MODELS` in `src/deepbridge/api/ops.py` |
 | Resume started a new chat | `deepbridge sessions show <id>` — the mapping was pruned or forgotten |
 | Reply arrives all at once | Something is buffering. Nothing may re-add `Accept-Encoding: gzip` to the completion request — a compressed stream can't be decoded incrementally |
