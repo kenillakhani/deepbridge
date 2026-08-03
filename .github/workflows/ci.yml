@@ -123,6 +123,29 @@ jobs:
           echo "$out" | grep -q "deps       installed" \
             || { echo "::error::doctor did not confirm the dependencies"; exit 1; }
 
+      - name: The installed CLI must ignore a local src/ tree
+        # `python -m` prepends the current directory to sys.path, ahead of PYTHONPATH, so
+        # running the installed CLI from a directory containing src/deepbridge/ silently ran
+        # THAT copy instead of the release. It surfaced as `version` reporting "unknown", but
+        # the real hazard is an installed command executing whatever the cwd offers.
+        run: |
+          set -e
+          export PATH="/tmp/dbhome/.local/bin:$PATH"
+          # The checkout itself is such a directory — the most likely place a user hits this.
+          got="$(deepbridge version)"
+          echo "from the repo checkout: $got"
+          [ "$got" = "deepbridge 0.0.0-ci" ] \
+            || { echo "::error::installed CLI resolved the wrong tree: $got"; exit 1; }
+          # And from a directory with a decoy package, to prove it is the path fix and not luck.
+          mkdir -p /tmp/decoy/src/deepbridge/cli
+          : > /tmp/decoy/src/__init__.py
+          : > /tmp/decoy/src/deepbridge/__init__.py
+          : > /tmp/decoy/src/deepbridge/cli/__init__.py
+          echo 'raise SystemExit("::error::the decoy tree was imported")' \
+            > /tmp/decoy/src/deepbridge/cli/main.py
+          ( cd /tmp/decoy && deepbridge version )
+          echo "local src/ correctly ignored"
+
       - name: Settings must work in the installed copy
         # `config` spans three modules that are easy to leave out of the tarball
         # (settings_spec, configcmd, and the .env writer). Importing them only happens when

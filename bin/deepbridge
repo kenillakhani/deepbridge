@@ -32,4 +32,23 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec "$PY" -m src.deepbridge.cli.main "$@"
+# Passed through the environment rather than interpolated into the -c program, so a path
+# containing a quote or a newline cannot break out of the Python string.
+export DEEPBRIDGE_ROOT="$ROOT"
+
+# Import from $ROOT and NOWHERE ELSE.
+#
+# `python -m` prepends the current directory to sys.path, ahead of PYTHONPATH. So running the
+# installed CLI from inside any directory that happens to contain `src/deepbridge/` — a git
+# checkout of this project, most obviously — silently executed THAT copy instead of the
+# installed release. The visible symptom was `deepbridge version` reporting "unknown" (the
+# checkout has no VERSION file, which is generated at build time), but the real hazard is an
+# installed command running whatever code the current directory offers.
+#
+# `-c` with an explicit sys.path avoids it: cwd is dropped, $ROOT goes first. Python's own
+# `-P` flag would do the same but needs 3.11, and the documented floor here is 3.10.
+exec "$PY" -c 'import os, sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".", os.getcwd())]
+sys.path.insert(0, os.environ["DEEPBRIDGE_ROOT"])
+from src.deepbridge.cli.main import main
+sys.exit(main())' "$@"
