@@ -196,13 +196,16 @@ section "Done"
 if (( UPGRADE )); then
   say "DeepBridge $VERSION installed. Your login and saved sessions were kept."
   say ""
-  say "  deepbridge start"
+  say "  deepbridge start          # run the proxy"
+  say "  deepbridge                # open Claude Code on DeepSeek"
 else
   say "DeepBridge $VERSION installed."
   say ""
   say "  1.  deepbridge setup      # enter your DeepSeek web login (once)"
-  say "  2.  deepbridge start      # run the proxy and point Claude Code at it"
-  say "  3.  restart Claude Code"
+  say "  2.  deepbridge start      # run the proxy in the background"
+  say "  3.  deepbridge            # open Claude Code on DeepSeek"
+  say ""
+  say "A plain \`claude\` keeps using Anthropic — both can run at the same time."
 fi
 
 if (( ! ON_PATH )); then
