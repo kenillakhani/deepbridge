@@ -405,7 +405,7 @@ class DeepSeekClient:
 
         post_kwargs = {"json": payload}
         if extra_headers:
-            post_kwargs["headers"] = extra_headers  # e.g. x-hif-leim/x-hif-dliq for vision
+            post_kwargs["headers"] = extra_headers  # caller-supplied per-request headers
         resp = self.session.post(
             "https://chat.deepseek.com/api/v0/chat/completion",
             **post_kwargs,
@@ -420,7 +420,7 @@ class DeepSeekClient:
         #
         # `_retry_on_stale` (not a bare recursive call) because three things must hold, and
         # the previous version got all three wrong: every argument has to be forwarded or an
-        # attachment turn silently loses its files and vision headers; the retry must be
+        # attachment turn silently loses its files and extra headers; the retry must be
         # pinned to a NEW session rather than reusing the caller's explicit one, or it
         # rebuilds the identical stale parent and fails the same way; and it must not be able
         # to recurse.

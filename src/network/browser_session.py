@@ -206,19 +206,18 @@ class BrowserSession:
         return get_pow_via_cdp_intercept(self._page, self._context)
 
     def upload_image(self, b64_data: str, media_type: str = "image/png",
-                     filename: str = "image.png", vision: bool = True,
-                     timeout_ms: int = 60000) -> dict:
+                     filename: str = "image.png", timeout_ms: int = 60000) -> dict:
         """
         Upload one image/file to chat.deepseek.com and return the ref_file_id to attach.
 
         Runs entirely inside the browser page: the page's own `fetch` handles multipart
-        upload, the PoW challenge (target_path /api/v0/file/upload_file), the vision fork,
-        and status polling — sidestepping curl_cffi's lack of multipart support. Returns
-        {"file_id": <id>, "vision": bool, "status": "SUCCESS"} or {"error": "..."}.
+        upload, the PoW challenge (target_path /api/v0/file/upload_file) and status
+        polling — sidestepping curl_cffi's lack of multipart support. Returns
+        {"file_id": <id>, "status": "SUCCESS"} or {"error": "..."}.
         """
         token = self._user_token
         result = self._page.evaluate('''
-        async ([token, b64, mediaType, filename, wantVision, timeoutMs]) => {
+        async ([token, b64, mediaType, filename, timeoutMs]) => {
           const log = [];
           try {
             // --- helper: solve a PoW for a given target_path via the WASM Worker ---
@@ -271,23 +270,19 @@ class BrowserSession:
             let fileId = upData.data.biz_data.id;
             log.push('uploaded ' + fileId);
 
-            // --- 3. fork to vision (for true image understanding) ---
-            let isVision = false;
-            if (wantVision) {
-              try {
-                const forkResp = await fetch('/api/v0/file/fork_file_task', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'Authorization': token },
-                  body: JSON.stringify({ file_id: fileId, to_model_type: 'vision' })
-                });
-                const forkData = await forkResp.json();
-                if (forkData.data && forkData.data.biz_data && forkData.data.biz_data.id) {
-                  fileId = forkData.data.biz_data.id; isVision = true; log.push('forked ' + fileId);
-                }
-              } catch (e) { log.push('fork failed: ' + e.message); }
-            }
-
-            // --- 4. poll fetch_files until SUCCESS ---
+            // --- 3. poll fetch_files until the parse reaches a terminal status ---
+            //
+            // The file is attached exactly as uploaded. Forking it to the vision model
+            // (fork_file_task + model_type:'vision') is what BROKE image support: the
+            // completion then came back as a bare ready+close with no content at all.
+            // Captured traffic from chat.deepseek.com shows the real UI never forks — it
+            // sends the raw upload id with model_type:null — and that shape answers image
+            // questions correctly, including midway through a long text conversation.
+            //
+            // Only SUCCESS is usable. CONTENT_EMPTY looks like a harmless "no text found",
+            // but a file in that state is silently ignored by the completion, which then
+            // streams back nothing — so it is reported as an error and the turn proceeds
+            // text-only rather than answering an image the model never actually received.
             const deadline = Date.now() + timeoutMs;
             const PENDING = ['PENDING','PARSING','UPLOADING','QUEUED'];
             while (Date.now() < deadline) {
@@ -297,7 +292,7 @@ class BrowserSession:
               const fData = await fResp.json();
               const files = fData.data && fData.data.biz_data && fData.data.biz_data.files;
               const st = files && files[0] && files[0].status;
-              if (st === 'SUCCESS') return { file_id: fileId, vision: isVision, status: 'SUCCESS', log };
+              if (st === 'SUCCESS') return { file_id: fileId, status: st, log };
               if (st && !PENDING.includes(st)) return { error: 'file status ' + st, log };
               await new Promise(r => setTimeout(r, 1500));
             }
@@ -306,27 +301,8 @@ class BrowserSession:
             return { error: String(e && e.message || e), log };
           }
         }
-        ''', [token, b64_data, media_type, filename, vision, timeout_ms])
+        ''', [token, b64_data, media_type, filename, timeout_ms])
         return result
-
-    def get_hif_headers(self) -> dict:
-        """Fetch the x-hif-leim / x-hif-dliq signed headers required for vision completions."""
-        token = self._user_token
-        return self._page.evaluate('''
-        async (token) => {
-          const out = {};
-          try {
-            const opts = { method: 'GET', headers: { 'Authorization': token } };
-            const [a, b] = await Promise.all([
-              fetch('https://hif-leim.deepseek.com/query', opts).then(r => r.text()).catch(() => ''),
-              fetch('https://hif-dliq.deepseek.com/query', opts).then(r => r.text()).catch(() => ''),
-            ]);
-            if (a) out['x-hif-leim'] = a.trim();
-            if (b) out['x-hif-dliq'] = b.trim();
-          } catch (e) {}
-          return out;
-        }
-        ''', token)
 
     def get_page(self):
         return self._page

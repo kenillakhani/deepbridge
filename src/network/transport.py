@@ -319,15 +319,12 @@ class PersistentSession:
         return self._run(self.browser_session.create_session)
 
     def upload_image(self, b64_data: str, media_type: str = "image/png",
-                     filename: str = "image.png", vision: bool = True) -> Dict:
+                     filename: str = "image.png") -> Dict:
         """Upload one image/file (runs on the browser thread, under the chat lock so it
-        doesn't race PoW solves). Returns {file_id, vision, status} or {error}."""
+        doesn't race PoW solves). Returns {file_id, status} or {error}."""
         with self._chat_lock:
             return self._run(self.browser_session.upload_image,
-                             b64_data, media_type, filename, vision)
-
-    def get_hif_headers(self) -> Dict:
-        return self._run(self.browser_session.get_hif_headers)
+                             b64_data, media_type, filename)
 
     def _get_headers(self, auth_token: str = None, pow_response: str = None) -> Dict:
         from src.anti_detection.headers import build_headers
